@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Everything CI runs, in the order CI runs it, so a local pass and a CI pass
+# cannot disagree: CI runs this file.
+#
+#   verify.sh              gofmt, vet, and the default suite, with no container
+#                          runtime reachable
+#   verify.sh integration  the integration-tagged suite, which needs one
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+case "${1:-default}" in
+default)
+	echo "==> gofmt"
+	unformatted="$(gofmt -l .)"
+	if [ -n "$unformatted" ]; then
+		printf 'not gofmt-clean:\n%s\n' "$unformatted" >&2
+		exit 1
+	fi
+
+	echo "==> go vet"
+	go vet ./...
+
+	# DOCKER_HOST points at nothing on purpose, so a reach for a container
+	# fails here rather than in a consumer's checkout.
+	echo "==> go test"
+	DOCKER_HOST=unix:///nonexistent/sqlbridge-no-container.sock \
+		go test -race -count=1 ./...
+	;;
+integration)
+	echo "==> go test -tags integration"
+	go test -race -count=1 -tags integration ./...
+	;;
+*)
+	echo "usage: verify.sh [default|integration]" >&2
+	exit 2
+	;;
+esac
