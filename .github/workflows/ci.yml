@@ -1,0 +1,46 @@
+name: CI
+
+# Ticket branches are verified by scripts/verify.sh through the pre-push hook,
+# so there is deliberately no trigger on a ticket-branch push: a batch is
+# checked as a pull request, and again on main once it merges.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  default-suite:
+    name: Default suite
+    # A draft pull request costs nothing until it is marked ready.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: ./scripts/verify.sh
+
+  integration-suite:
+    name: Integration suite
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    # Longer than the 15 minutes the other repos allow, because the Oracle
+    # image this suite will use takes about a minute to become ready.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: ./scripts/verify.sh integration
