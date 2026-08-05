@@ -18,7 +18,9 @@ import (
 // label a caller writes their own retry loop against.
 var (
 	// ErrInvalidConfig means the configuration could not be used as written.
-	// It is reported before any I/O is attempted.
+	// It is reported before any I/O is attempted. A malformed procedure call
+	// arrives here too, for the same reason: it is a mistake in the call that
+	// is caught before the call is made.
 	ErrInvalidConfig = errors.New("invalid configuration")
 
 	// ErrUnavailable means no usable session could be established. It covers
@@ -101,7 +103,32 @@ func classify(err error) error {
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 
-	switch number := engineErr.Number; {
+	return labelled(err, engineErr.Number)
+}
+
+// classifySink labels an error a row sink returned.
+//
+// A sink that ends with rows.Err(), which is the shape a reader of database/sql
+// writes without thinking about it, hands back the engine's own error rather than
+// one of its own. That error keeps the sentinel it would have had anywhere else:
+// a procedure that raises after its rows is still procedure-raised, and labelling
+// it as the caller's failure would lose exactly the distinction between a
+// business rejection and an outage that ErrProcedureRaised exists to draw.
+//
+// Anything else is the sink's own failure. It is wrapped and left unlabelled,
+// because it did not come from the engine and this package has no business
+// saying it did — a caller's errors.Is against their own error still works.
+func classifySink(name string, err error) error {
+	var engineErr mssqldriver.Error
+	if errors.As(err, &engineErr) {
+		return labelled(err, engineErr.Number)
+	}
+	return fmt.Errorf("sqlbridge: the row sink for %s: %w", name, err)
+}
+
+// labelled wraps an engine error with the sentinel its number earns.
+func labelled(err error, number int32) error {
+	switch {
 	case number >= procRaisedMinNumber:
 		return fmt.Errorf("%w: %w", ErrProcedureRaised, err)
 	case unavailableNumbers[number]:

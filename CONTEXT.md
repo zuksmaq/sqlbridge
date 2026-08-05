@@ -26,6 +26,13 @@ Whether a procedure parameter carries a value in, receives one out, or
 does both.
 _Avoid_: mode, kind, type
 
+**Parameter role**:
+What one argument of a procedure call is for, of which direction is
+only part. Three roles are directed parameters of the procedure; the
+row sink and the return status are parameters of the call without being
+parameters of the procedure.
+_Avoid_: kind, type, variant
+
 **Row sink**:
 The caller's function that a procedure's result set is drained through
 while the call is still in progress.

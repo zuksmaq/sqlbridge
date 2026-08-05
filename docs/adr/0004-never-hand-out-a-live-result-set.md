@@ -15,13 +15,23 @@ caller supplies, and the drain finishes before the call returns.
 
 ## Consequences
 
-Draining inside the procedure call is not a cost, it is a requirement:
-SQL Server does not populate out parameters until every row has been
-read. The row sink turns that protocol constraint into a guarantee, so
-when a call returns, its out parameters and return status are already
-valid. The alternative — handing back a result set and populating out
-parameters only once the caller drains it — makes reading a parameter too
-early return a zero value with no error, which is the kind of bug that
+Draining inside the procedure call is not a cost, it is a requirement.
+SQL Server sends a procedure's out parameters and its return status only
+after its rows, so neither is available while a result set is still
+open: a caller holding one reads a zero and no error at all.
+
+Measured against SQL Server 2022 and `go-mssqldb` v1.10.0, the two are
+not equally strict. Closing the result set is enough for the out
+parameters, because the driver finishes reading the response as it
+closes. The return status needs every row genuinely read, because the
+driver collects it while looking for rows and discards it when merely
+closing.
+
+The row sink turns both constraints into a guarantee, so when a call
+returns, its out parameters and return status are already valid. The
+alternative — handing back a result set and populating out parameters
+only once the caller drains it — makes reading a parameter too early
+return a zero value with no error, which is the kind of bug that
 survives review.
 
 A query that fails before yielding anything reports its error on the

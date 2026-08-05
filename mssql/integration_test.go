@@ -4,6 +4,7 @@ package mssql_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"sync"
@@ -337,6 +338,459 @@ func TestIntegrationSQLServer(t *testing.T) {
 		assertConnectionReturned(t, db)
 	})
 
+	t.Run("a procedure receives input and returns output parameters", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_sum",
+			"@a INT, @b INT, @total INT OUTPUT, @label NVARCHAR(50) OUTPUT AS "+
+				"SELECT @total = @a + @b, @label = N'summed'")
+
+		var (
+			total int
+			// A string destination needs no declared size on this engine, unlike
+			// Oracle's: an empty one is sent as nvarchar(max) and holds whatever
+			// comes back.
+			label string
+		)
+		if err := db.Call(t.Context(), proc,
+			mssql.In("a", 2),
+			mssql.In("b", 3),
+			mssql.Out("total", &total),
+			mssql.Out("label", &label)); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		// Read here and nowhere else: immediately on return, with no intervening
+		// step. That is the guarantee, and these lines are the test of it.
+		if total != 5 {
+			t.Errorf("@total = %d, want 5", total)
+		}
+		if label != "summed" {
+			t.Errorf("@label = %q, want %q", label, "summed")
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The case the row-sink design exists for. SQL Server does not send an output
+	// parameter until the result set has been read, so a caller who read @count
+	// without draining the rows first would see 0 and no error at all.
+	t.Run("a procedure returning both rows and output parameters", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_rows_and_out",
+			"@count INT OUTPUT AS "+
+				"SELECT n FROM (VALUES (1), (2), (3)) AS t(n) ORDER BY n; "+
+				"SET @count = 3")
+
+		var (
+			count int
+			got   []int
+		)
+		if err := db.Call(t.Context(), proc,
+			mssql.Out("count", &count),
+			mssql.Rows(func(rows *sql.Rows) error {
+				for rows.Next() {
+					var n int
+					if err := rows.Scan(&n); err != nil {
+						return err
+					}
+					got = append(got, n)
+				}
+				return rows.Err()
+			})); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if want := []int{1, 2, 3}; !slices.Equal(got, want) {
+			t.Errorf("the row sink read %v, want %v", got, want)
+		}
+		if count != 3 {
+			t.Errorf("@count = %d, want 3 immediately on return", count)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The premise the two subtests above rest on, pinned against the engine and the
+	// driver rather than believed, by making the same call through the raw pool the
+	// way a caller who skipped Call would have to.
+	//
+	// Two separate facts, and Call needs both halves of its work to cover them: an
+	// output parameter reads zero for as long as the rows are open, and the return
+	// status stays zero unless every row is read, because this driver's Close
+	// finishes reading the response — which lands the output parameters — but
+	// discards the return status on the way past.
+	//
+	// A failure here means the premise moved, most likely under a driver upgrade,
+	// not that Call is broken. Read it as a prompt to revisit why Call drains.
+	t.Run("the raw pool shows what Call is for", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_raw_pool",
+			"@count INT OUTPUT AS "+
+				"SELECT n FROM (VALUES (1), (2), (3)) AS t(n) ORDER BY n; "+
+				"SET @count = 3; RETURN 9")
+
+		var (
+			count  int
+			status mssqldriver.ReturnStatus
+		)
+		rows, err := db.DB().QueryContext(t.Context(), proc,
+			sql.Named("count", sql.Out{Dest: &count}), &status)
+		if err != nil {
+			t.Fatalf("QueryContext() = %v, want rows", err)
+		}
+
+		// The mistake in full: reading an output parameter while the rows that have
+		// to be read first are still sitting there unread. No error, just a zero.
+		if count != 0 {
+			t.Errorf("@count = %d with the rows still open, want 0:"+
+				" the trap Call exists to remove is no longer there", count)
+		}
+
+		if err := rows.Close(); err != nil {
+			t.Fatalf("Close() = %v, want nil", err)
+		}
+		if count != 3 {
+			t.Errorf("@count = %d once the response was finished, want 3", count)
+		}
+		// Closing is not reading, and the return status is the answer that needs the
+		// reading. This is what the drain in Call earns that a Close cannot.
+		if status != 0 {
+			t.Errorf("the return status = %d without a single row read, want 0:"+
+				" the drain in Call is no longer what earns it", status)
+		}
+	})
+
+	t.Run("every result set is drained, not only the first", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_two_sets",
+			"@total INT OUTPUT AS "+
+				"SELECT n FROM (VALUES (1), (2)) AS t(n) ORDER BY n; "+
+				"SELECT n FROM (VALUES (3), (4), (5)) AS t(n) ORDER BY n; "+
+				"SET @total = 5")
+
+		var (
+			total int
+			sets  int
+			got   []int
+		)
+		if err := db.Call(t.Context(), proc,
+			mssql.Out("total", &total),
+			mssql.Rows(func(rows *sql.Rows) error {
+				sets++
+				for rows.Next() {
+					var n int
+					if err := rows.Scan(&n); err != nil {
+						return err
+					}
+					got = append(got, n)
+				}
+				return rows.Err()
+			})); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if sets != 2 {
+			t.Errorf("the row sink was called %d times, want 2, once per result set", sets)
+		}
+		if want := []int{1, 2, 3, 4, 5}; !slices.Equal(got, want) {
+			t.Errorf("the row sink read %v, want %v", got, want)
+		}
+		if total != 5 {
+			t.Errorf("@total = %d, want 5 immediately on return", total)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// A row sink is free to stop reading: Call reads the rest, because on this
+	// engine an unread row is an output parameter that has not been sent yet.
+	t.Run("a row sink that stops early still leaves the output parameters valid", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_partial",
+			"@count INT OUTPUT AS "+manyRowsQuery+"; SET @count = 10")
+
+		var (
+			count int
+			read  int
+		)
+		if err := db.Call(t.Context(), proc,
+			mssql.Out("count", &count),
+			mssql.Rows(func(rows *sql.Rows) error {
+				if rows.Next() {
+					read++
+				}
+				return nil
+			})); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if read != 1 {
+			t.Fatalf("the row sink read %d rows, want 1 before stopping", read)
+		}
+		if count != 10 {
+			t.Errorf("@count = %d, want 10: Call did not finish the drain", count)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a procedure with no row sink still drains its rows", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_unread",
+			"@count INT OUTPUT AS "+manyRowsQuery+"; SET @count = 10")
+
+		var count int
+		if err := db.Call(t.Context(), proc, mssql.Out("count", &count)); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if count != 10 {
+			t.Errorf("@count = %d, want 10: the rows nobody asked for were not drained", count)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("an in-out parameter is revised in place", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_double",
+			"@n INT OUTPUT AS SET @n = @n * 2")
+
+		n := 21
+		if err := db.Call(t.Context(), proc, mssql.InOut("n", &n)); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if n != 42 {
+			t.Errorf("@n = %d, want 42: the value passed in was not revised", n)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a return status is retrievable", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_status", "AS RETURN 7")
+
+		var status int32
+		if err := db.Call(t.Context(), proc, mssql.ReturnStatus(&status)); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if status != 7 {
+			t.Errorf("the return status = %d, want 7", status)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a return status arrives alongside rows and output parameters", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_everything",
+			"@count INT OUTPUT AS "+
+				"SELECT n FROM (VALUES (1), (2)) AS t(n) ORDER BY n; "+
+				"SET @count = 2; RETURN 9")
+
+		var (
+			count  int
+			status int32
+			rows   int
+		)
+		if err := db.Call(t.Context(), proc,
+			mssql.Out("count", &count),
+			mssql.ReturnStatus(&status),
+			mssql.Rows(func(r *sql.Rows) error {
+				for r.Next() {
+					rows++
+				}
+				return r.Err()
+			})); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if rows != 2 {
+			t.Errorf("the row sink read %d rows, want 2", rows)
+		}
+		if count != 2 {
+			t.Errorf("@count = %d, want 2 immediately on return", count)
+		}
+		if status != 9 {
+			t.Errorf("the return status = %d, want 9 immediately on return", status)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The case that isolates Call's own drain from the reading a row sink happens to
+	// do. Every other subtest here is satisfied by closing the rows, because this
+	// driver finishes reading the response on close and the output parameters land
+	// with it — a row sink that reads everything hides the difference entirely.
+	//
+	// The return status is the answer that closing does not produce, so asking for
+	// one over a result set that nobody reads is the one call that fails outright
+	// without the drain in Call.
+	t.Run("a return status over rows nobody reads still arrives", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_status_unread",
+			"@count INT OUTPUT AS "+manyRowsQuery+"; SET @count = 10; RETURN 9")
+
+		var (
+			count  int
+			status int32
+		)
+		if err := db.Call(t.Context(), proc,
+			mssql.Out("count", &count),
+			mssql.ReturnStatus(&status)); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if count != 10 {
+			t.Errorf("@count = %d, want 10", count)
+		}
+		if status != 9 {
+			t.Errorf("the return status = %d, want 9: the rows were not drained", status)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The same, with a row sink that reads one row and stops, since a caller who
+	// takes only what they need must not lose the return status by doing so.
+	t.Run("a return status survives a row sink that stops early", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_status_partial",
+			"AS "+manyRowsQuery+"; RETURN 9")
+
+		var status int32
+		read := 0
+		if err := db.Call(t.Context(), proc,
+			mssql.ReturnStatus(&status),
+			mssql.Rows(func(rows *sql.Rows) error {
+				if rows.Next() {
+					read++
+				}
+				return nil
+			})); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if read != 1 {
+			t.Fatalf("the row sink read %d rows, want 1 before stopping", read)
+		}
+		if status != 9 {
+			t.Errorf("the return status = %d, want 9: the rest of the rows were not drained", status)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a row sink's error stops the drain and is returned wrapped", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_sink_error",
+			"@count INT OUTPUT AS "+manyRowsQuery+"; SET @count = 10")
+
+		refused := errors.New("this row is not one I can use")
+
+		var count int
+		err := db.Call(t.Context(), proc,
+			mssql.Out("count", &count),
+			mssql.Rows(func(rows *sql.Rows) error {
+				rows.Next()
+				return refused
+			}))
+		if !errors.Is(err, refused) {
+			t.Fatalf("Call() = %v, want the row sink's own error wrapped", err)
+		}
+		// The row sink's failure is not the engine's, so it carries no sentinel.
+		if errors.Is(err, mssql.ErrUnavailable) {
+			t.Error("Call() labelled the row sink's error as a database failure")
+		}
+		// @count is documented as not guaranteed after a row sink failed, so it is
+		// not asserted here. The connection still has to come back.
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a deliberately raised error surfaces as the procedure-raised sentinel", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_raise",
+			"AS THROW 50001, 'the customer is not eligible', 1")
+
+		err := db.Call(t.Context(), proc)
+		if !errors.Is(err, mssql.ErrProcedureRaised) {
+			t.Fatalf("Call() = %v, want it to match ErrProcedureRaised", err)
+		}
+		// Not an outage, and distinguishable from one.
+		if errors.Is(err, mssql.ErrUnavailable) {
+			t.Error("Call() labelled a business rejection as a database failure")
+		}
+
+		var engineErr mssqldriver.Error
+		if !errors.As(err, &engineErr) {
+			t.Fatalf("Call() = %v, want the driver's error wrapped underneath", err)
+		}
+		if engineErr.Number != 50001 {
+			t.Errorf("engine error number = %d, want 50001", engineErr.Number)
+		}
+	})
+
+	// A procedure that raises after its rows, which reaches the drain rather than
+	// the call that starts it. The sentinel has to be the same either way.
+	t.Run("an error raised after the rows is still procedure-raised", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_raise_late",
+			"AS "+manyRowsQuery+"; THROW 50002, 'not eligible after all', 1")
+
+		err := db.Call(t.Context(), proc, mssql.Rows(func(rows *sql.Rows) error {
+			for rows.Next() {
+			}
+			return nil
+		}))
+		if !errors.Is(err, mssql.ErrProcedureRaised) {
+			t.Fatalf("Call() = %v, want it to match ErrProcedureRaised", err)
+		}
+	})
+
+	// Ending a row sink with rows.Err() is what a reader of database/sql writes
+	// without thinking about it, and it is how a procedure that raises after its
+	// rows reports itself. The sentinel has to survive the trip out through the
+	// sink, or the shape everybody writes is the shape that loses the distinction
+	// between a business rejection and an outage.
+	t.Run("a row sink relaying a raised error keeps the sentinel", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_raise_through_sink",
+			"AS "+manyRowsQuery+"; THROW 50003, 'not eligible after all', 1")
+
+		err := db.Call(t.Context(), proc, mssql.Rows(func(rows *sql.Rows) error {
+			for rows.Next() {
+			}
+			return rows.Err()
+		}))
+		if !errors.Is(err, mssql.ErrProcedureRaised) {
+			t.Fatalf("Call() = %v, want it to match ErrProcedureRaised", err)
+		}
+		if errors.Is(err, mssql.ErrUnavailable) {
+			t.Error("Call() labelled a business rejection as a database failure")
+		}
+
+		var engineErr mssqldriver.Error
+		if !errors.As(err, &engineErr) {
+			t.Fatalf("Call() = %v, want the driver's error wrapped underneath", err)
+		}
+		if engineErr.Number != 50003 {
+			t.Errorf("engine error number = %d, want 50003", engineErr.Number)
+		}
+	})
+
+	t.Run("an injected deadline bounds a procedure call", func(t *testing.T) {
+		short := reachable
+		short.QueryTimeout = time.Second
+		db := newClient(t, short)
+		proc := createProcedure(t, db, "sqlbridge_slow", "AS WAITFOR DELAY '00:00:10'")
+
+		// t.Context carries no deadline of its own, so the one that fires is the
+		// injected one. A driver-level timeout would arrive as a driver error.
+		start := time.Now()
+		err := db.Call(t.Context(), proc)
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Call() = %v, want it to match context.DeadlineExceeded", err)
+		}
+		if elapsed > 5*time.Second {
+			t.Errorf("Call() took %v, want it bounded by the 1s QueryTimeout", elapsed)
+		}
+	})
+
 	t.Run("one client is safe to use from many goroutines", func(t *testing.T) {
 		db := newClient(t, reachable)
 		table := createTable(t, db, "sqlbridge_concurrent")
@@ -401,6 +855,28 @@ func createTable(t *testing.T, db *mssql.DB, name string) string {
 		// t.Context is already cancelled by the time cleanups run. This cleanup is
 		// registered after the client's own, so it runs before the pool closes.
 		if _, err := db.Exec(context.Background(), "DROP TABLE "+name); err != nil {
+			t.Errorf("dropping %s = %v, want nil", name, err)
+		}
+	})
+	return name
+}
+
+// createProcedure creates the named procedure from body — everything a CREATE
+// PROCEDURE statement carries after its name — and drops it when the test
+// finishes, so that subtests sharing one container do not share state.
+//
+// The statement is assembled here rather than parameterised because a procedure
+// definition cannot be a parameter. Every part of it is a test-supplied constant.
+func createProcedure(t *testing.T, db *mssql.DB, name, body string) string {
+	t.Helper()
+
+	if _, err := db.Exec(t.Context(), "CREATE PROCEDURE "+name+" "+body); err != nil {
+		t.Fatalf("creating %s = %v, want nil", name, err)
+	}
+	t.Cleanup(func() {
+		// t.Context is already cancelled by the time cleanups run. This cleanup is
+		// registered after the client's own, so it runs before the pool closes.
+		if _, err := db.Exec(context.Background(), "DROP PROCEDURE "+name); err != nil {
 			t.Errorf("dropping %s = %v, want nil", name, err)
 		}
 	})
