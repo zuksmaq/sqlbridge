@@ -28,8 +28,10 @@ default)
 		go test -race -count=1 ./...
 	;;
 integration)
+	# Longer than go test's own 10 minute default, because starting the engines
+	# is most of the wall clock here.
 	echo "==> go test -tags integration"
-	go test -race -count=1 -tags integration ./...
+	go test -race -count=1 -tags integration -timeout 20m ./...
 	;;
 *)
 	echo "usage: verify.sh [default|integration]" >&2
