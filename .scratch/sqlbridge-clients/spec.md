@@ -371,8 +371,15 @@ first iteration rather than as a second return value. This is a known
 wart of the shape and is documented on the method.
 
 `Exec(ctx, sql, args...) (int64, error)` returns rows affected.
-Document that SQL Server reports -1 when `SET NOCOUNT ON` is in effect
-and that this is the server's answer, not an error.
+Document that the count is the server's answer rather than an error
+when `SET NOCOUNT ON` suppresses it.
+
+This paragraph previously said SQL Server reports -1 in that case.
+Amended during ticket 03: the -1 is an ADO.NET convention, and
+`go-mssqldb` reports 0, because it accumulates a row count only from a
+DONE token that carries one and `NOCOUNT` sends none. A 0 there is
+therefore ambiguous and does not mean the command had no effect, which
+is what `Exec` documents.
 
 `Call(ctx, name, params...) error` takes the procedure name and its
 parameters and returns only an error. Everything a call produces —
