@@ -30,8 +30,12 @@ default)
 integration)
 	# Longer than go test's own 10 minute default, because starting the engines
 	# is most of the wall clock here.
+	#
+	# One package at a time: go test would otherwise run the engines' suites
+	# concurrently, and two database containers starting at once are slow enough
+	# to miss their own readiness deadlines on a machine of any modest size.
 	echo "==> go test -tags integration"
-	go test -race -count=1 -tags integration -timeout 20m ./...
+	go test -race -count=1 -p 1 -tags integration -timeout 20m ./...
 	;;
 *)
 	echo "usage: verify.sh [default|integration]" >&2
