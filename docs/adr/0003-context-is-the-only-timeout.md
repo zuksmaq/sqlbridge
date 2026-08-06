@@ -12,6 +12,27 @@ annotating the `ConnTimeout` field with "Use context for timeouts."
 We force both drivers' timeout options off and treat `context` as the
 only authority on how long an operation may take.
 
+Amended during ticket 05, which is the first code written against
+`go-ora` rather than about it. Three corrections, none of which changes
+the decision:
+
+- `go-ora` v2.9.0 no longer defaults `TIMEOUT` to fifteen seconds; it
+  parses to zero unless a connection string asks for one. The option is
+  still forced, because a supplied connection string can still ask and
+  because a default that has moved once can move back.
+- Oracle's separate `CONNECTION TIMEOUT`, which the spec left open, is
+  forced to zero as well. `go-ora` accepts zero there and reads it as
+  "no dial timeout", and it dials with `DialContext`, so the dial stays
+  bounded by the caller's context. Every timeout option `go-ora` reads
+  is therefore overwritten.
+- That is not true of SQL Server, and this ADR used to claim it was.
+  `msdsn` parses `dial timeout` from a supplied connection string and
+  wraps the dial's context in it, and this library leaves that alone on
+  purpose. It bounds establishing a connection rather than running an
+  operation, so `context` remains the only authority over how long work
+  may take — but a caller who sets it has changed something, and saying
+  no timeout parameter survives was too strong.
+
 [ora678]: https://github.com/sijms/go-ora/issues/678
 
 ## Considered Options
@@ -33,9 +54,18 @@ between a careless caller and an unbounded wait, so setting it to zero is
 a deliberate opt-out rather than a tuning knob.
 
 A connection string supplied through the escape hatch is parsed and has
-its timeout parameters overwritten before use. Configuration cannot
-reintroduce a driver-level timeout, which is surprising enough to be
-worth saying out loud in the option's documentation.
+its timeout parameters overwritten before use: all of them on Oracle,
+and all but the dial timeout on SQL Server. Configuration cannot
+reintroduce a driver-level timeout over an operation, which is
+surprising enough to be worth saying out loud in the option's
+documentation.
+
+On Oracle that overwrite is a URL rewrite, because `go-ora` takes a
+connection string rather than a parsed configuration. A connection
+string that is not an `oracle://` URL — a TNS connect descriptor, a
+JDBC string — therefore cannot be rewritten, and is rejected rather
+than passed through: passing one through would leave it silently
+running without the policy this decision exists to guarantee.
 
 Callers now inherit a real obligation: a long-running procedure needs an
 explicitly longer deadline, and a caller who wants no deadline at all has
