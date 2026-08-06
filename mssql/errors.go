@@ -89,6 +89,12 @@ var (
 // unlabelled for the same reason: a wrong label is worse than none. Anything
 // that is not an engine error at all could not have reached a session, and is
 // unavailable.
+//
+// The oracle package's counterpart takes the operation's context as well, and
+// that asymmetry is deliberate rather than drift: this driver reports a
+// cancelled operation with the caller's own context error, where go-ora reports
+// the engine's answer to the break it used to stop one and leaves the context
+// error to be restored. Nothing needs restoring here.
 func classify(err error) error {
 	if err == nil {
 		return nil

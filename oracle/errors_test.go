@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	oraclenet "github.com/sijms/go-ora/v2/network"
 )
@@ -107,13 +108,20 @@ func TestClassify(t *testing.T) {
 			in:   engineError(904), // invalid identifier
 			want: nil,
 		},
+		// The context this case is classified under is live, so nothing here
+		// cancelled anything and the cancellation the engine reports is somebody
+		// else's — a DBA's, most likely. It is left to speak for itself.
+		"a cancel nobody here asked for carries no sentinel": {
+			in:   engineError(cancelledCode),
+			want: nil,
+		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			got := classify(tc.in)
+			got := classify(t.Context(), tc.in)
 
 			if !strings.Contains(got.Error(), tc.in.Error()) {
 				t.Errorf("classify() = %q, want the cause %q still in the chain",
@@ -141,7 +149,7 @@ func TestClassify(t *testing.T) {
 func TestClassifyKeepsTheEngineCodeReachable(t *testing.T) {
 	t.Parallel()
 
-	err := classify(engineError(1))
+	err := classify(t.Context(), engineError(1))
 
 	var engineErr *oraclenet.OracleError
 	if !errors.As(err, &engineErr) {
@@ -159,7 +167,7 @@ func TestClassifyLeavesContextErrorsMatchable(t *testing.T) {
 		t.Run(base.Error(), func(t *testing.T) {
 			t.Parallel()
 
-			got := classify(fmt.Errorf("reading rows: %w", base))
+			got := classify(t.Context(), fmt.Errorf("reading rows: %w", base))
 
 			if !errors.Is(got, base) {
 				t.Errorf("classify() = %v, want it to match %v", got, base)
@@ -173,10 +181,101 @@ func TestClassifyLeavesContextErrorsMatchable(t *testing.T) {
 	}
 }
 
+// The invariant this package's deadline guarantee rests on, and the one place
+// where the two engines' drivers genuinely differ in what they hand back.
+// go-mssqldb reports the caller's context error itself; go-ora aborts the
+// statement by breaking the connection and reports the engine's answer to that
+// break, so the context error has to be restored here or errors.Is against
+// context.DeadlineExceeded — which works everywhere else in Go — would not work
+// here.
+func TestClassifyReportsACancelledStatementAsTheContextError(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		ctx  func(*testing.T) context.Context
+		in   error
+		want error // the context error expected, nil when the failure carries none
+	}{
+		"a statement the injected deadline cut": {
+			ctx:  expiredContext,
+			in:   engineError(cancelledCode),
+			want: context.DeadlineExceeded,
+		},
+		"a statement the caller cancelled": {
+			ctx:  cancelledContext,
+			in:   engineError(cancelledCode),
+			want: context.Canceled,
+		},
+		// The rule is narrow on purpose. A deadline that expires just as a real
+		// engine failure arrives must not turn that failure into a timeout, so
+		// only the cancellation the engine itself reports is read this way.
+		"a real failure that raced the deadline keeps its own label": {
+			ctx:  expiredContext,
+			in:   engineError(1),
+			want: nil,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got := classify(tc.ctx(t), tc.in)
+
+			if tc.want == nil {
+				if errors.Is(got, context.DeadlineExceeded) || errors.Is(got, context.Canceled) {
+					t.Fatalf("classify() = %v, want no context error", got)
+				}
+				if !errors.Is(got, ErrConstraintViolation) {
+					t.Errorf("classify() = %v, want it to keep matching ErrConstraintViolation", got)
+				}
+				return
+			}
+
+			if !errors.Is(got, tc.want) {
+				t.Fatalf("classify() = %v, want it to match %v", got, tc.want)
+			}
+			for _, sentinel := range sentinels {
+				if errors.Is(got, sentinel) {
+					t.Errorf("classify() = %v, want no sentinel, matched %v", got, sentinel)
+				}
+			}
+
+			// Still reachable underneath, so a caller who wants to know the
+			// engine's own account of the cancellation can have it.
+			var engineErr *oraclenet.OracleError
+			if !errors.As(got, &engineErr) {
+				t.Fatalf("classify() = %v, want the driver's error wrapped underneath", got)
+			}
+			if engineErr.ErrCode != cancelledCode {
+				t.Errorf("ErrCode = %d, want %d", engineErr.ErrCode, cancelledCode)
+			}
+		})
+	}
+}
+
+// expiredContext returns a context whose deadline has already passed.
+func expiredContext(t *testing.T) context.Context {
+	t.Helper()
+
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// cancelledContext returns a context the caller has already cancelled.
+func cancelledContext(t *testing.T) context.Context {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	return ctx
+}
+
 func TestClassifyPassesNilThrough(t *testing.T) {
 	t.Parallel()
 
-	if err := classify(nil); err != nil {
+	if err := classify(t.Context(), nil); err != nil {
 		t.Errorf("classify(nil) = %v, want nil", err)
 	}
 }

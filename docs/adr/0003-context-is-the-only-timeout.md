@@ -33,6 +33,30 @@ the decision:
   may take — but a caller who sets it has changed something, and saying
   no timeout parameter survives was too strong.
 
+Amended again during ticket 06, the first code to run an operation
+against Oracle rather than only connect to one. With the driver's own
+timeouts off, breaking the connection is the only way an operation is
+stopped, and running one against a real engine shows two things about
+that:
+
+- `go-ora` does not report the caller's context when the break reaches a
+  running operation. What comes back is the engine's answer to the break
+  — `ORA-01013`, a driver error, where every Go caller expects a context
+  error. The `oracle` package restores the context error when its own
+  context is what ended, keeping the engine's account wrapped
+  underneath, so `errors.Is` against `context.DeadlineExceeded` works
+  here the way it does everywhere else. `go-mssqldb` reports `ctx.Err()`
+  itself and needs none of that, which is the one place the two
+  packages' error handling genuinely differs. A context that ends before
+  an operation reaches the driver at all — while it waits for a
+  connection, say — still arrives as itself, from `database/sql`.
+- A caller inherits one more limit with the driver's timeouts gone: a
+  break reaches a session running SQL within a moment, and a session
+  sleeping in `DBMS_SESSION.SLEEP` only when it wakes. A deadline is
+  therefore prompt against work and not against a sleep. Nothing short
+  of killing the session would improve on that, and this library does
+  not kill sessions.
+
 [ora678]: https://github.com/sijms/go-ora/issues/678
 
 ## Considered Options

@@ -54,6 +54,12 @@ const (
 	procRaisedMaxCode = 20999
 )
 
+// cancelledCode is what the engine answers a break with: ORA-01013, "user
+// requested cancel of current operation". It is how every operation stopped by
+// its context arrives, because breaking the connection is how the driver stops
+// one. See classify for what is done about that, and why.
+const cancelledCode = 1013
+
 // The engine error codes this package labels. Curated rather than exhaustive:
 // an unrecognised code is left unlabelled, because guessing wrong is worse than
 // saying nothing.
@@ -106,13 +112,14 @@ var (
 // wrapped underneath so that errors.As still yields the driver's
 // *network.OracleError and its exact engine code.
 //
-// Context cancellation and deadline errors are wrapped without a sentinel, so
-// that errors.Is against the standard context errors keeps working the way it
-// does everywhere else. An engine error this package does not recognise is left
-// unlabelled for the same reason: a wrong label is worse than none. Anything
-// that is not an engine error at all could not have reached a session, and is
-// unavailable.
-func classify(err error) error {
+// ctx is the context the operation ran under, and it is here because this driver
+// does not report a caller's context itself. Context cancellation and deadline
+// errors are wrapped without a sentinel, so that errors.Is against the standard
+// context errors keeps working the way it does everywhere else. An engine error
+// this package does not recognise is left unlabelled for the same reason: a
+// wrong label is worse than none. Anything that is not an engine error at all
+// could not have reached a session, and is unavailable.
+func classify(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -124,6 +131,24 @@ func classify(err error) error {
 	var engineErr *oraclenet.OracleError
 	if !errors.As(err, &engineErr) {
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+
+	// The one place the two engines' drivers genuinely differ in what they hand
+	// back. go-mssqldb answers a cancelled operation with the caller's own
+	// context error; go-ora stops one by breaking the connection and answers with
+	// whatever the engine says about the break, which is ORA-01013 — a driver
+	// error, where ADR-0003 and every Go caller expect a context error.
+	// Restoring it is what makes errors.Is against context.DeadlineExceeded work
+	// here the way it does everywhere else.
+	//
+	// The engine's own account stays wrapped underneath, and the rule is narrow
+	// deliberately: only a cancellation the engine itself reports is read this
+	// way, so a real failure that merely raced the deadline keeps its own label
+	// rather than being turned into a timeout. A cancellation arriving while the
+	// context is still live was somebody else's — a DBA's, most likely — and is
+	// left to speak for itself.
+	if engineErr.ErrCode == cancelledCode && ctx.Err() != nil {
+		return fmt.Errorf("sqlbridge: %w: %w", ctx.Err(), err)
 	}
 
 	return labelled(err, engineErr.ErrCode)

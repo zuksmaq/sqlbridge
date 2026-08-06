@@ -33,6 +33,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"time"
 
 	oracledriver "github.com/sijms/go-ora/v2"
 
@@ -47,6 +48,10 @@ const engine = "oracle"
 // is safe for concurrent use by multiple goroutines.
 type DB struct {
 	db *sql.DB
+
+	// queryTimeout is the resolved deadline every operation falls back to when
+	// its caller supplied none. Held resolved so no operation has to.
+	queryTimeout time.Duration
 }
 
 // New opens a connection pool for cfg and, unless WithLazyConnect was supplied,
@@ -132,7 +137,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*DB, error) {
 		slog.Bool("pinged", !o.lazy),
 	)
 
-	return &DB{db: db}, nil
+	return &DB{db: db, queryTimeout: settings.QueryTimeout}, nil
 }
 
 // DB returns the underlying pool, so that a caller can start a transaction or
