@@ -20,10 +20,14 @@ before trusting any of them as a complete list.
 
 ## The connection is never yours to close
 
-In DB-API you take a connection, make a cursor, execute, fetch, and
-close both — usually inside a `with` block, and occasionally not.
+In DB-API you take a connection, make a DB-API cursor, execute, fetch,
+and close both — usually inside a `with` block, and occasionally not.
 
-Here there is no cursor and nothing to close per operation. `Query`
+Here there is no such object and nothing to close per operation. Note
+that this document uses *cursor* on its own in the sense `CONTEXT.md`
+gives it — the out parameter an Oracle procedure returns a result set
+through — which is a different thing entirely, and the only kind you
+still declare. `Query`
 hands back an iterator that closes the rows and returns the connection
 however the loop ends: exhausted, `break`, `return`, or a panic in the
 loop body. A procedure's rows arrive through a function you supply,
@@ -60,18 +64,24 @@ return tx.Commit()
 
 ## A deadline replaces every timeout setting
 
-Both drivers' own timeouts are forced off, and `context` is the only
-authority on how long an operation may take. A statement that used to
-be bounded by a driver or connection-string timeout is now bounded by
+Every driver timeout governing how long an operation may take is forced
+off, leaving `context` as the only authority over that. Work that used
+to be bounded by a driver or connection-string timeout is now bounded by
 the context you pass, or by `QueryTimeout` — 30 seconds by default —
 when you pass one carrying no deadline.
 
-Two consequences. A long nightly procedure that used to need a raised
-driver timeout now just needs a context with a longer deadline, and
-your own deadline always wins, including one longer than the default. A
-statement that used to die at 15 seconds because of `go-ora`'s
-`TIMEOUT` default, for a reason that appeared nowhere in the calling
-code, no longer does.
+So a long nightly procedure that used to need a raised driver timeout
+now just needs a context with a longer deadline, and your own deadline
+always wins, including one longer than the default. Whatever
+connection-level timeout the Python side was configured with has no
+equivalent here and should not be translated into one: set a deadline on
+the context instead, at the call site that knows how long the work
+should take.
+
+One exception is worth knowing before you tune anything: SQL Server's
+`dial timeout` survives on a supplied connection string, because it
+bounds establishing a connection rather than running an operation. See
+the README's warts for the detail.
 
 A timeout arrives as `context.DeadlineExceeded`, matchable with
 `errors.Is` the way it is everywhere else in Go — not as a driver
@@ -124,9 +134,12 @@ a parameter, and `Call` returns only an error.
 - Input, output and in-out parameters are `In`, `Out` and `InOut`, and
   an `Out` destination is populated the moment `Call` returns without
   error. On SQL Server that is a genuine guarantee rather than a
-  convention — the protocol will not send an output parameter until
-  every row has been read, so reading one too early in Python yielded a
-  zero value and no error at all. `Call` does the reading for you.
+  convention: the engine sends a procedure's outputs only after its
+  rows, so any client holding an open result set reads a zero and no
+  error at all. `Call` does the reading for you. ADR-0004 records what
+  was measured — closing the result set is enough for the output
+  parameters, while the return status needs every row genuinely read —
+  and the row sink satisfies both.
 - A result set is drained through `Rows` on SQL Server, or `Cursor` on
   Oracle. You never wrap a `SYS_REFCURSOR` yourself.
 - A SQL Server return status is `ReturnStatus`, which Oracle has no

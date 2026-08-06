@@ -81,6 +81,35 @@ during it arrives unlabelled — an `ORA-20xxx` that would be
 to anyone branching on sentinels, which is the audience the warts
 section is for, and neither existed when this ticket was written.
 
+**Review caught four claims that outran the ADRs, and one is left for
+another ticket.** Writing documentation against a design turns out to be
+a good way to find where the design's own prose has drifted:
+
+- ADR-0003 was amended twice after the sentence "both drivers' timeouts
+  are forced off" was written. SQL Server's `dial timeout` survives a
+  supplied connection string on purpose, and `msdsn` wraps the dial's
+  context in it. The README now says which timeout is forced, which
+  survives, and why — as a wart of its own.
+- The migration notes claimed a statement "used to die at 15 seconds
+  because of `go-ora`'s `TIMEOUT` default". Wrong twice over: ticket 05
+  found v2.9.0 already parses that option to zero, and a Python service
+  never ran `go-ora` at all. Cut rather than corrected.
+- ADR-0004 measured a distinction the drafted docs collapsed. Closing
+  the result set is enough for SQL Server's output parameters; only the
+  return status needs every row genuinely read. Both documents now say
+  it the measured way.
+- The README claimed `database/sql`'s bad-connection retry applies
+  throughout. It does not apply to an `oracle.Call` carrying a cursor,
+  which pins a connection and so has no second one to fall back to —
+  which `oracle/operations.go` already knew and said.
+
+Left alone deliberately: `mssql.Call`'s own doc comment says SQL Server
+"sends an output parameter only after every row of every result set has
+been read", which is the too-strong reading ADR-0004 corrects. It is
+ticket 04's line, it does not mislead anyone about what `Call`
+guarantees, and rewording it belongs in a ticket that owns that file
+rather than in a documentation one.
+
 **The doc comment criterion was already met.** Every exported identifier
 across `mssql`, `oracle` and `internal/pool` already had a doc comment
 led by its own name, and all three packages already had a package

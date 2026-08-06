@@ -6,9 +6,11 @@ Oracle.
 
 Each client owns its connection pool so that it can configure the pool
 correctly, and exposes that pool so a caller can still run a transaction
-or hand it to `messaging/outbox`. Both drivers' own timeouts are forced
-off and `context` becomes the only authority on how long anything may
-take, with a default deadline applied when a caller supplies none.
+or hand it to `messaging/outbox`. Every driver timeout that governs how
+long an *operation* may take is forced off, leaving `context` as the
+only authority over that, with a default deadline applied when a caller
+supplies none. One dial timeout survives on SQL Server and is left
+alone deliberately; the section on warts says which and why.
 Failures arrive as five sentinel errors to branch on, with the driver's
 own error still wrapped underneath. Pool statistics are available as
 OpenTelemetry instruments, so the next time something times out in
@@ -190,9 +192,12 @@ default:
 }
 ```
 
-Both listings are the `Example` functions in `mssql/example_test.go` and
-`oracle/example_test.go`. They are compiled by the default test suite,
-so they cannot drift from the API without breaking the build.
+Both listings are copies of the `Example` functions in
+`mssql/example_test.go` and `oracle/example_test.go`, with spaces for
+tabs. Those functions are the authority: they are compiled by the
+default test suite, so an API change breaks the build rather than
+leaving them wrong. A listing here is only Markdown and can drift from
+them — read the files, or pkg.go.dev, if the two ever disagree.
 
 ## Sizing the pool
 
@@ -324,6 +329,21 @@ cannot be enforced would silently reintroduce exactly the failure
 exists to prevent, so it is refused instead. Wallets, SSL and most other
 options are URL query parameters and are unaffected.
 
+### One SQL Server dial timeout survives, on purpose
+
+Every Oracle timeout option is overwritten. SQL Server is one short of
+that: `msdsn` reads a `dial timeout` from a supplied connection string
+and wraps the dial's context in it, and this package leaves it alone.
+
+It is left alone because it bounds *establishing* a connection rather
+than running an operation, so `context` is still the only authority over
+how long work may take — which is the guarantee ADR-0003 actually makes.
+But a caller who sets `dial timeout` has changed something real, and the
+claim that no timeout parameter survives would be too strong. What is
+forced to zero is `ConnTimeout`, the one that governs an operation;
+`KeepAlive` is likewise left alone, because a keepalive is not a timeout
+and it helps detect a dead peer.
+
 ### An Oracle cursor's first fetch outruns the deadline
 
 The single place in either package where `context` is not the authority
@@ -361,6 +381,13 @@ What is already retried underneath is `database/sql`'s own handling of
 cached connection twice and then once on a fresh one before the failure
 reaches you. That covers the stale-socket case, `go-ora` documents it as
 its failover mechanism, and it is not duplicated here.
+
+One call does not get it. An `oracle.Call` carrying a `Cursor` has to
+pin a single connection for its whole life, because a cursor is only
+valid on the session that produced it — and a statement run on a pinned
+connection is not a pooled statement, so there is no second connection
+for `database/sql` to fall back to. A call without a cursor goes through
+the pool and keeps the retry.
 
 The one exception is a connection `oracle.Call` condemns by hand, for
 the cursor case described above. That is not a retry — the failed call
@@ -402,9 +429,9 @@ no plan to add one, per
 [ADR-0001 on parallel packages](docs/adr/0001-parallel-packages-per-engine.md).
 
 The engines genuinely differ, and the differences are exactly the ones
-that would have to be hidden: SQL Server will not populate an output
-parameter until every row has been read, while Oracle sends them with
-the reply; SQL Server has a return status and Oracle has none; Oracle
+that would have to be hidden: SQL Server sends a procedure's outputs
+only after its rows, while Oracle sends them with the reply; SQL Server
+has a return status and Oracle has none; Oracle
 cannot return a result set except through a cursor and needs a declared
 size on a string output parameter; one addresses a database and the
 other a service. An interface over that pair would have to lie about at
