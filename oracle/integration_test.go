@@ -4,8 +4,10 @@ package oracle_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -440,6 +442,512 @@ func TestIntegrationOracle(t *testing.T) {
 		assertConnectionReturned(t, db)
 	})
 
+	t.Run("a procedure receives input and returns output parameters", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_sum",
+			"(a IN NUMBER, b IN NUMBER, total OUT NUMBER, label OUT VARCHAR2) AS "+
+				"BEGIN total := a + b; label := 'summed'; END;")
+
+		var (
+			total int
+			// A string destination is given 4000 characters here, because Size
+			// was not supplied. On SQL Server it needs no size at all.
+			label string
+		)
+		if err := db.Call(t.Context(), proc,
+			oracle.In("a", 2),
+			oracle.In("b", 3),
+			oracle.Out("total", &total),
+			oracle.Out("label", &label)); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		// Read here and nowhere else: immediately on return, with no intervening
+		// step. That is the guarantee, and these lines are the test of it.
+		if total != 5 {
+			t.Errorf("total = %d, want 5", total)
+		}
+		if label != "summed" {
+			t.Errorf("label = %q, want %q", label, "summed")
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The block this package synthesises passes arguments in named notation, and
+	// this is what proves it: the parameters are supplied in the opposite order to
+	// the procedure's own, and a positional call would subtract them the wrong way
+	// round.
+	t.Run("parameters are passed by name rather than by position", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_subtract",
+			"(a IN NUMBER, b IN NUMBER, difference OUT NUMBER) AS "+
+				"BEGIN difference := a - b; END;")
+
+		var difference int
+		if err := db.Call(t.Context(), proc,
+			oracle.In("b", 3),
+			oracle.In("a", 10),
+			oracle.Out("difference", &difference)); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if difference != 7 {
+			t.Errorf("difference = %d, want 7: the arguments went in by position", difference)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("an in-out parameter is revised in place", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_double",
+			"(n IN OUT NUMBER) AS BEGIN n := n * 2; END;")
+
+		n := 21
+		if err := db.Call(t.Context(), proc, oracle.InOut("n", &n)); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if n != 42 {
+			t.Errorf("n = %d, want 42: the value passed in was not revised", n)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// A packaged procedure is the shape most Oracle procedures actually take, and
+	// it is called by the name a caller would write in SQL. Nothing about the call
+	// differs, which is the point of asserting it.
+	t.Run("a packaged procedure is called by its qualified name", func(t *testing.T) {
+		db := newClient(t, reachable)
+		pkg := createPackage(t, db, "sqlbridge_pkg",
+			"PROCEDURE greet(who IN VARCHAR2, greeting OUT VARCHAR2);",
+			"PROCEDURE greet(who IN VARCHAR2, greeting OUT VARCHAR2) AS "+
+				"BEGIN greeting := 'hello ' || who; END;")
+
+		var greeting string
+		if err := db.Call(t.Context(), pkg+".greet",
+			oracle.In("who", "oracle"),
+			oracle.Out("greeting", &greeting)); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if want := "hello oracle"; greeting != want {
+			t.Errorf("greeting = %q, want %q", greeting, want)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The size a string output parameter is given is the driver's buffer rather
+	// than anything Oracle knows about, so a value longer than it never arrives.
+	// Both halves are pinned here: what Size buys, and what the default costs.
+	t.Run("a string output parameter longer than the default needs a size", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_long_text",
+			"(n IN NUMBER, text OUT VARCHAR2) AS BEGIN text := RPAD('x', n, 'x'); END;")
+
+		var sized string
+		if err := db.Call(t.Context(), proc,
+			oracle.In("n", 5000),
+			oracle.Out("text", &sized, oracle.Size(5000))); err != nil {
+			t.Fatalf("Call() with Size(5000) = %v, want nil", err)
+		}
+		if len(sized) != 5000 {
+			t.Errorf("the sized parameter received %d characters, want 5000", len(sized))
+		}
+
+		// The same call without a size, which is the documented default in
+		// action. A procedure that returns more than it was given room for is
+		// Oracle's error to report, and reporting it is better than a value
+		// silently cut short.
+		var unsized string
+		err := db.Call(t.Context(), proc,
+			oracle.In("n", 5000),
+			oracle.Out("text", &unsized))
+		if err == nil {
+			t.Fatalf("Call() without a size = nil and %d characters,"+
+				" want the engine to refuse the 4000-character default", len(unsized))
+		}
+		if !strings.Contains(err.Error(), "ORA-06502") {
+			t.Errorf("Call() without a size = %v, want ORA-06502, the buffer being too small", err)
+		}
+
+		// A value the default does hold, so that the boundary is where it is
+		// documented to be rather than somewhere lower.
+		var within string
+		if err := db.Call(t.Context(), proc,
+			oracle.In("n", 4000),
+			oracle.Out("text", &within)); err != nil {
+			t.Fatalf("Call() for 4000 characters = %v, want the default to hold them", err)
+		}
+		if len(within) != 4000 {
+			t.Errorf("the default received %d characters, want 4000", len(within))
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a procedure returns a result set through a cursor", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_cursor",
+			"(result OUT SYS_REFCURSOR) AS "+
+				"BEGIN OPEN result FOR SELECT level AS n FROM dual CONNECT BY level <= 3; END;")
+
+		var got []int
+		if err := db.Call(t.Context(), proc,
+			oracle.Cursor("result", func(rows *sql.Rows) error {
+				for rows.Next() {
+					var n int
+					if err := rows.Scan(&n); err != nil {
+						return err
+					}
+					got = append(got, n)
+				}
+				return rows.Err()
+			})); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if want := []int{1, 2, 3}; !slices.Equal(got, want) {
+			t.Errorf("the row sink read %v, want %v", got, want)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The Oracle counterpart of SQL Server's rows-and-output-parameters case. It
+	// proves less here and is worth having anyway: Oracle sends the output
+	// parameters with the call's reply, so unlike SQL Server they are already
+	// valid before a single row is read.
+	t.Run("a cursor and output parameters arrive from one call", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_cursor_and_out",
+			"(result OUT SYS_REFCURSOR, total OUT NUMBER) AS "+
+				"BEGIN OPEN result FOR SELECT level AS n FROM dual CONNECT BY level <= 3;"+
+				" total := 3; END;")
+
+		var (
+			total int
+			got   []int
+		)
+		if err := db.Call(t.Context(), proc,
+			oracle.Out("total", &total),
+			oracle.Cursor("result", func(rows *sql.Rows) error {
+				for rows.Next() {
+					var n int
+					if err := rows.Scan(&n); err != nil {
+						return err
+					}
+					got = append(got, n)
+				}
+				return rows.Err()
+			})); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if want := []int{1, 2, 3}; !slices.Equal(got, want) {
+			t.Errorf("the row sink read %v, want %v", got, want)
+		}
+		if total != 3 {
+			t.Errorf("total = %d, want 3 immediately on return", total)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// A cursor is only valid on the session that opened it, so the call holds one
+	// connection from the block that opens it to the last row read. A pool of one
+	// is what makes that observable: an implementation that read the rows on a
+	// second connection would wait here for a connection that is never coming, and
+	// die on its own deadline rather than returning rows.
+	t.Run("one connection carries the whole cursor call", func(t *testing.T) {
+		single := reachable
+		single.MaxOpenConns = 1
+		db := newClient(t, single)
+		proc := createProcedure(t, db, "sqlbridge_cursor_pinned",
+			"(result OUT SYS_REFCURSOR) AS "+
+				"BEGIN OPEN result FOR "+manyRowsQuery+"; END;")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+
+		read, inUse := 0, int64(0)
+		if err := db.Call(ctx, proc, oracle.Cursor("result", func(rows *sql.Rows) error {
+			// Counted while the rows are open, which is the only moment it can be
+			// counted: one connection out on loan and no more.
+			inUse = int64(db.DB().Stats().InUse)
+			for rows.Next() {
+				read++
+			}
+			return rows.Err()
+		})); err != nil {
+			t.Fatalf("Call() = %v, want rows: the cursor was read on another session", err)
+		}
+
+		if read != 10 {
+			t.Errorf("the row sink read %d rows, want 10", read)
+		}
+		if inUse != 1 {
+			t.Errorf("Stats().InUse = %d while the cursor was open, want 1", inUse)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The counterpart of SQL Server's early-stopping row sink, and it costs
+	// nothing here: the output parameters arrived with the call, so there is no
+	// drain to finish and the unread rows are simply discarded.
+	t.Run("a row sink that stops early leaves the output parameters valid", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_cursor_partial",
+			"(result OUT SYS_REFCURSOR, total OUT NUMBER) AS "+
+				"BEGIN OPEN result FOR "+manyRowsQuery+"; total := 10; END;")
+
+		var (
+			total int
+			read  int
+		)
+		if err := db.Call(t.Context(), proc,
+			oracle.Out("total", &total),
+			oracle.Cursor("result", func(rows *sql.Rows) error {
+				if rows.Next() {
+					read++
+				}
+				return nil
+			})); err != nil {
+			t.Fatalf("Call() = %v, want nil", err)
+		}
+
+		if read != 1 {
+			t.Fatalf("the row sink read %d rows, want 1 before stopping", read)
+		}
+		if total != 10 {
+			t.Errorf("total = %d, want 10", total)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a row sink's error stops the read and is returned wrapped", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_sink_error",
+			"(result OUT SYS_REFCURSOR) AS BEGIN OPEN result FOR "+manyRowsQuery+"; END;")
+
+		refused := errors.New("this row is not one I can use")
+
+		err := db.Call(t.Context(), proc,
+			oracle.Cursor("result", func(rows *sql.Rows) error {
+				rows.Next()
+				return refused
+			}))
+		if !errors.Is(err, refused) {
+			t.Fatalf("Call() = %v, want the row sink's own error wrapped", err)
+		}
+		// The row sink's failure is not the engine's, so it carries no sentinel.
+		if errors.Is(err, oracle.ErrUnavailable) {
+			t.Error("Call() labelled the row sink's error as a database failure")
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a deliberately raised error surfaces as the procedure-raised sentinel", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_raise",
+			"AS BEGIN RAISE_APPLICATION_ERROR(-20001, 'the customer is not eligible'); END;")
+
+		err := db.Call(t.Context(), proc)
+		if !errors.Is(err, oracle.ErrProcedureRaised) {
+			t.Fatalf("Call() = %v, want it to match ErrProcedureRaised", err)
+		}
+		// Not an outage, and distinguishable from one.
+		if errors.Is(err, oracle.ErrUnavailable) {
+			t.Error("Call() labelled a business rejection as a database failure")
+		}
+
+		var engineErr *oraclenet.OracleError
+		if !errors.As(err, &engineErr) {
+			t.Fatalf("Call() = %v, want the driver's error wrapped underneath", err)
+		}
+		if engineErr.ErrCode != 20001 {
+			t.Errorf("engine error code = %d, want 20001", engineErr.ErrCode)
+		}
+	})
+
+	// The pinned connection has further to fall than a pooled one, so the promise
+	// that a failed call releases it is worth asserting on the cursor path
+	// specifically.
+	t.Run("a cursor call that fails still returns its connection", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_cursor_raise",
+			"(result OUT SYS_REFCURSOR) AS "+
+				"BEGIN RAISE_APPLICATION_ERROR(-20003, 'no cursor for you'); END;")
+
+		err := db.Call(t.Context(), proc,
+			oracle.Cursor("result", func(*sql.Rows) error { return nil }))
+		if !errors.Is(err, oracle.ErrProcedureRaised) {
+			t.Fatalf("Call() = %v, want it to match ErrProcedureRaised", err)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The failure this package cannot label, and the pool damage it very nearly
+	// caused. A procedure that raises while its cursor is being fetched breaks the
+	// reply off mid-flight, and go-ora recovers from that everywhere except a ref
+	// cursor's first fetch: it stops reading and leaves the engine's account — the
+	// ORA-20002 below — unread on the session. That is how this was found. The
+	// connection went back to the pool holding it, and the DROP PROCEDURE this
+	// subtest's own cleanup ran failed with somebody else's rejection.
+	//
+	// So the connection is closed instead of pooled, and what is asserted is the
+	// promise that survives: the next caller gets their own answer. A failure on
+	// the sentinel line below means the driver started reading the break, which is
+	// the prompt to delete the discard rather than a fault in this package.
+	t.Run("a cursor that fails mid-read does not poison the next statement", func(t *testing.T) {
+		single := reachable
+		single.MaxOpenConns = 1
+		db := newClient(t, single)
+		fn := createFunction(t, db, "sqlbridge_refuse",
+			"(n IN NUMBER) RETURN NUMBER AS BEGIN"+
+				" IF n > 1 THEN RAISE_APPLICATION_ERROR(-20002, 'not eligible after all'); END IF;"+
+				" RETURN n; END;")
+		proc := createProcedure(t, db, "sqlbridge_cursor_raises",
+			"(result OUT SYS_REFCURSOR) AS BEGIN OPEN result FOR"+
+				" SELECT "+fn+"(level) AS n FROM dual CONNECT BY level <= 3; END;")
+
+		err := db.Call(t.Context(), proc, oracle.Cursor("result", func(rows *sql.Rows) error {
+			for rows.Next() {
+			}
+			return rows.Err()
+		}))
+		if err == nil {
+			t.Fatal("Call() = nil, want the raised error to stop the read")
+		}
+		if errors.Is(err, oracle.ErrProcedureRaised) {
+			t.Errorf("Call() = %v, want no sentinel: the driver read no engine error"+
+				" to label, so one arriving here means the driver improved", err)
+		}
+		// Neither is it an outage. A session was established; what happened after
+		// that is simply not known here.
+		if errors.Is(err, oracle.ErrUnavailable) {
+			t.Errorf("Call() = %v, want it not labelled a database failure", err)
+		}
+
+		// The connection was closed rather than pooled, which with a pool of one
+		// leaves nothing behind at all.
+		if got := db.DB().Stats().OpenConnections; got != 0 {
+			t.Errorf("Stats().OpenConnections = %d, want 0:"+
+				" the broken session went back into the pool", got)
+		}
+
+		// The assertion that matters. This runs on a connection of its own and must
+		// answer its own question, not repeat the ORA-20002 above.
+		var got int
+		for rows, err := range db.Query(t.Context(), "SELECT 7 FROM dual") {
+			if err != nil {
+				t.Fatalf("the next statement = %v, want a row:"+
+					" it was handed the failed call's error", err)
+			}
+			if err := rows.Scan(&got); err != nil {
+				t.Fatalf("Scan() = %v, want nil", err)
+			}
+		}
+		if got != 7 {
+			t.Errorf("the next statement read %d, want 7", got)
+		}
+	})
+
+	t.Run("an injected deadline bounds a procedure call", func(t *testing.T) {
+		short := reachable
+		short.QueryTimeout = time.Second
+		db := newClient(t, short)
+		proc := createProcedure(t, db, "sqlbridge_slow_proc",
+			"AS n NUMBER; BEGIN SELECT COUNT(*) INTO n FROM "+slowJoin+"; END;")
+
+		// t.Context carries no deadline of its own, so the one that fires is the
+		// injected one. A driver-level timeout would arrive as a driver error.
+		start := time.Now()
+		err := db.Call(t.Context(), proc)
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Call() = %v, want it to match context.DeadlineExceeded", err)
+		}
+		if elapsed > 5*time.Second {
+			t.Errorf("Call() took %v, want it bounded by the 1s QueryTimeout", elapsed)
+		}
+		if got := db.DB().Stats().InUse; got != 0 {
+			t.Errorf("Stats().InUse = %d, want 0: the connection was not released", got)
+		}
+	})
+
+	// The cursor path reaches the engine twice and holds a connection of its own
+	// across both, so the deadline is asserted on it separately. This is the half
+	// it reaches: the block that opens the cursor is an ordinary statement, and a
+	// procedure that spends its time before OPEN is cut like any other.
+	t.Run("an injected deadline bounds the block that opens a cursor", func(t *testing.T) {
+		short := reachable
+		short.QueryTimeout = time.Second
+		db := newClient(t, short)
+		proc := createProcedure(t, db, "sqlbridge_slow_before_cursor",
+			"(result OUT SYS_REFCURSOR) AS n NUMBER; BEGIN"+
+				" SELECT COUNT(*) INTO n FROM "+slowJoin+";"+
+				" OPEN result FOR SELECT 1 AS n FROM dual; END;")
+
+		start := time.Now()
+		err := db.Call(t.Context(), proc, oracle.Cursor("result", func(rows *sql.Rows) error {
+			for rows.Next() {
+			}
+			return rows.Err()
+		}))
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Call() = %v, want it to match context.DeadlineExceeded", err)
+		}
+		if elapsed > 5*time.Second {
+			t.Errorf("Call() took %v, want it bounded by the 1s QueryTimeout", elapsed)
+		}
+		if got := db.DB().Stats().InUse; got != 0 {
+			t.Errorf("Stats().InUse = %d, want 0: the pinned connection was not released", got)
+		}
+	})
+
+	// And this is the half it does not reach, pinned here rather than only
+	// written down. go_ora.WrapRefCursor takes a context and passes it only to the
+	// call that wraps the rows; RefCursor.Query, which does the fetching, takes
+	// none and arms nothing that watches one. A deadline expiring during that
+	// fetch is therefore noticed when the fetch finishes rather than when it
+	// expires, and the call overruns by however long the rows took.
+	//
+	// A failure here — an elapsed time near the deadline rather than near the
+	// sleep — means the driver started honouring the context, which is the prompt
+	// to delete this subtest and the warning on Cursor that goes with it.
+	t.Run("an injected deadline does not reach a cursor's first fetch", func(t *testing.T) {
+		short := reachable
+		short.QueryTimeout = time.Second
+		db := newClient(t, short)
+		// A sleep rather than work, because this is the one case where nothing is
+		// trying to cancel it: what is being measured is a fetch running to
+		// completion long after the deadline that should have stopped it.
+		fn := createFunction(t, db, "sqlbridge_slow_row",
+			"(n IN NUMBER) RETURN NUMBER AS BEGIN DBMS_SESSION.SLEEP(5); RETURN n; END;")
+		proc := createProcedure(t, db, "sqlbridge_slow_fetch",
+			"(result OUT SYS_REFCURSOR) AS BEGIN OPEN result FOR"+
+				" SELECT "+fn+"(level) AS n FROM dual CONNECT BY level <= 1; END;")
+
+		start := time.Now()
+		// Whether this reports the deadline or the row it fetched is a race between
+		// the fetch finishing and the context's watcher closing the rows behind it,
+		// so neither is asserted. The time it took is the point.
+		_ = db.Call(t.Context(), proc, oracle.Cursor("result", func(rows *sql.Rows) error {
+			for rows.Next() {
+			}
+			return rows.Err()
+		}))
+		elapsed := time.Since(start)
+
+		if elapsed < 4*time.Second {
+			t.Errorf("Call() took %v, want it to have run past its 1s deadline for the"+
+				" length of the 5s fetch: the driver now honours the context", elapsed)
+		}
+		if got := db.DB().Stats().InUse; got != 0 {
+			t.Errorf("Stats().InUse = %d, want 0: the pinned connection was not released", got)
+		}
+	})
+
 	t.Run("one client is safe to use from many goroutines", func(t *testing.T) {
 		db := newClient(t, reachable)
 		table := createTable(t, db, "sqlbridge_concurrent")
@@ -508,6 +1016,71 @@ func createTable(t *testing.T, db *oracle.DB, name string) string {
 		}
 	})
 	return name
+}
+
+// createProcedure creates the named procedure from body — everything a CREATE
+// PROCEDURE statement carries after its name, parameter list and all — and drops
+// it when the test finishes, so that subtests sharing one container do not share
+// state.
+//
+// The statement is assembled here rather than parameterised because a procedure
+// definition cannot be a parameter. Every part of it is a test-supplied constant.
+func createProcedure(t *testing.T, db *oracle.DB, name, body string) string {
+	t.Helper()
+
+	define(t, db, "CREATE PROCEDURE "+name+" "+body)
+	dropAtEnd(t, db, "DROP PROCEDURE "+name)
+	return name
+}
+
+// createFunction is createProcedure for a function, which the tests need only so
+// that a cursor can select something that raises partway through its rows.
+func createFunction(t *testing.T, db *oracle.DB, name, body string) string {
+	t.Helper()
+
+	define(t, db, "CREATE FUNCTION "+name+" "+body)
+	dropAtEnd(t, db, "DROP FUNCTION "+name)
+	return name
+}
+
+// createPackage creates the named package from its declaration and its body —
+// each being what the CREATE statement carries after AS — and drops it when the
+// test finishes. A packaged procedure is the shape most Oracle procedures take,
+// so calling one is worth proving on the real thing.
+//
+// The two statements share one drop, because dropping the package takes the body
+// with it.
+func createPackage(t *testing.T, db *oracle.DB, name, declaration, body string) string {
+	t.Helper()
+
+	define(t, db, "CREATE PACKAGE "+name+" AS "+declaration+" END "+name+";")
+	dropAtEnd(t, db, "DROP PACKAGE "+name)
+	define(t, db, "CREATE PACKAGE BODY "+name+" AS "+body+" END "+name+";")
+	return name
+}
+
+// define runs a DDL statement, which cannot be parameterised: every part of one
+// here is a test-supplied constant.
+func define(t *testing.T, db *oracle.DB, statement string) {
+	t.Helper()
+
+	if _, err := db.Exec(t.Context(), statement); err != nil {
+		t.Fatalf("running %.40q = %v, want nil", statement, err)
+	}
+}
+
+// dropAtEnd undoes a definition when the test finishes, so that subtests sharing
+// one container do not share state.
+func dropAtEnd(t *testing.T, db *oracle.DB, drop string) {
+	t.Helper()
+
+	t.Cleanup(func() {
+		// t.Context is already cancelled by the time cleanups run. This cleanup is
+		// registered after the client's own, so it runs before the pool closes.
+		if _, err := db.Exec(context.Background(), drop); err != nil {
+			t.Errorf("running %q = %v, want nil", drop, err)
+		}
+	})
 }
 
 // assertConnectionReturned fails unless the pool has nothing out on loan and

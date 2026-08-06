@@ -13,6 +13,24 @@ business operation twice. We classify failures instead: `ErrTransient`
 marks one that repeating could plausibly fix, and the caller — who knows
 whether repeating is safe — decides.
 
+Amended during ticket 07, which found the one place a connection has to
+be condemned by hand. Leaving `driver.ErrBadConn` entirely to
+`database/sql` assumes the driver reports a connection it has broken,
+and for one operation `go-ora` v2.9.0 does not: when the engine breaks
+off its reply during a cursor's first fetch, `RefCursor.Query` stops
+reading without taking the reason off the wire and hands the connection
+back as though it were healthy. What it left unread stays on the
+session, and the next statement to use that connection is given somebody
+else's error — which is how this was found.
+
+`oracle.Call` therefore condemns that one connection itself, with
+`conn.Raw` returning `driver.ErrBadConn` so `database/sql` closes it
+instead of pooling it. This does not reintroduce retrying, which remains
+the caller's decision and the whole point of this ADR: nothing is
+repeated, and the failed call still fails. It replaces a report the
+driver owed and did not make, for one narrowly detected condition, and a
+driver that recovers there makes it dead code.
+
 ## Considered Options
 
 Retrying reads only, on the grounds that a query is idempotent by

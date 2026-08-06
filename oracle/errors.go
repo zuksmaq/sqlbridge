@@ -128,6 +128,22 @@ func classify(ctx context.Context, err error) error {
 		return fmt.Errorf("sqlbridge: %w", err)
 	}
 
+	// The engine broke off its reply and the driver stopped reading without taking
+	// the reason off the wire, which is what a cursor's first fetch does with
+	// any failure — see discardBrokenSession, which closes the connection this
+	// leaves unusable. Two things it is not: a cancellation, unless this
+	// operation's own context is what ended, read the same narrow way ORA-01013 is
+	// below; and ErrUnavailable, which would claim no session could be established
+	// when one plainly was. What actually failed was never read, so nothing here
+	// pretends to know it.
+	if errors.Is(err, oraclenet.ErrConnReset) {
+		if ctx.Err() != nil {
+			return fmt.Errorf("sqlbridge: %w: %w", ctx.Err(), err)
+		}
+		return fmt.Errorf("sqlbridge: the engine broke off its reply and the driver"+
+			" did not read why: %w", err)
+	}
+
 	var engineErr *oraclenet.OracleError
 	if !errors.As(err, &engineErr) {
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
@@ -152,6 +168,29 @@ func classify(ctx context.Context, err error) error {
 	}
 
 	return labelled(err, engineErr.ErrCode)
+}
+
+// classifySink labels an error a row sink returned.
+//
+// A sink that ends with rows.Err(), which is the shape a reader of database/sql
+// writes without thinking about it, hands back the engine's own error rather than
+// one of its own. That error keeps the sentinel it would have had anywhere else:
+// a procedure that raises after opening its cursor is still procedure-raised, and
+// labelling it as the caller's failure would lose exactly the distinction between
+// a business rejection and an outage that ErrProcedureRaised exists to draw.
+//
+// Anything else is the sink's own failure. It is wrapped and left unlabelled,
+// because it did not come from the engine and this package has no business saying
+// it did — a caller's errors.Is against their own error still works.
+func classifySink(ctx context.Context, name string, err error) error {
+	var engineErr *oraclenet.OracleError
+	if errors.As(err, &engineErr) {
+		// Rather than labelled, because an engine error reaching a row sink is
+		// still subject to the ORA-01013 reading classify does and this is not
+		// the place to keep a second copy of it.
+		return classify(ctx, err)
+	}
+	return fmt.Errorf("sqlbridge: the row sink for %s: %w", name, err)
 }
 
 // labelled wraps an engine error with the sentinel its code earns.
