@@ -57,6 +57,26 @@ that:
   of killing the session would improve on that, and this library does
   not kill sessions.
 
+Amended a third time during ticket 07, which is the first code to read
+an Oracle cursor, and which found the one operation this decision does
+not reach. `go_ora.WrapRefCursor` takes a context and passes it only to
+the call that wraps the rows; the fetch itself is `RefCursor.Query`,
+which takes no context and arms nothing that watches one. A deadline
+expiring during a cursor's first fetch is therefore noticed when the
+fetch returns rather than when it expires, and the call overruns by
+however long the rows took to produce. Opening the cursor is bounded
+normally, and so is every fetch after the first.
+
+Nothing in this library can close that gap. The session's context
+watchdog is armed by the driver's own unexported `StartContext`, and
+running the fetch on a goroutine to abandon it at the deadline would
+trade a missed deadline for a connection held past it — which is the
+leak ADR-0004 exists to prevent. So it is documented on `oracle.Cursor`,
+where a caller declaring a cursor will see it, and pinned by an
+integration subtest that sleeps inside a fetch under a shorter deadline
+and asserts the overrun. A driver that honours the context makes that
+subtest fail, which is the prompt to delete this amendment.
+
 [ora678]: https://github.com/sijms/go-ora/issues/678
 
 ## Considered Options
