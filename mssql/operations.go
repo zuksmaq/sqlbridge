@@ -5,9 +5,18 @@ import (
 	"database/sql"
 	"fmt"
 	"iter"
+	"time"
 
 	"github.com/zuksmaq/sqlbridge/internal/pool"
 )
+
+// executor is what an operation runs on. Both *sql.DB and *sql.Tx satisfy it as
+// they stand, which is what lets the pool and a transaction share one
+// implementation of each operation rather than growing two that can drift.
+type executor interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
 
 // Query runs query for the rows it returns, yielding the same *sql.Rows once per
 // row for the caller to scan.
@@ -32,39 +41,7 @@ import (
 // authority. When ctx carries no deadline the resolved QueryTimeout applies
 // instead, so a careless call cannot wait forever on a silently dead socket.
 func (d *DB) Query(ctx context.Context, query string, args ...any) iter.Seq2[*sql.Rows, error] {
-	return func(yield func(*sql.Rows, error) bool) {
-		ctx, cancel := pool.EnsureDeadline(ctx, d.queryTimeout)
-		defer cancel()
-
-		rows, err := d.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			yield(nil, classify(err))
-			return
-		}
-		// The whole point: this runs however the loop below ends, including on a
-		// panic unwinding through yield, and it is what returns the connection.
-		// Registered after cancel so that it runs before it, releasing the rows
-		// while their context is still live.
-		//
-		// Cancelling the injected deadline would eventually close the rows too,
-		// since database/sql watches the context, but only on another goroutine
-		// and only when a deadline was injected in the first place. This close is
-		// the one that makes the release synchronous and unconditional.
-		//
-		// Its error is dropped because it is not lost: database/sql folds a close
-		// failure into rows.Err(), which is reported below.
-		defer rows.Close()
-
-		for rows.Next() {
-			if !yield(rows, nil) {
-				return
-			}
-		}
-
-		if err := rows.Err(); err != nil {
-			yield(nil, classify(err))
-		}
-	}
+	return runQuery(ctx, d.db, d.queryTimeout, query, args...)
 }
 
 // Exec runs command for its effect on data and reports how many rows it
@@ -82,22 +59,7 @@ func (d *DB) Query(ctx context.Context, query string, args ...any) iter.Seq2[*sq
 // ctx bounds the operation, and the resolved QueryTimeout applies when ctx
 // carries no deadline of its own.
 func (d *DB) Exec(ctx context.Context, command string, args ...any) (int64, error) {
-	ctx, cancel := pool.EnsureDeadline(ctx, d.queryTimeout)
-	defer cancel()
-
-	result, err := d.db.ExecContext(ctx, command, args...)
-	if err != nil {
-		return 0, classify(err)
-	}
-
-	affected, err := result.RowsAffected()
-	if err != nil {
-		// Unreachable with this driver, which never fails here, but the count is
-		// not ours to invent if that changes. No sentinel: the command already
-		// ran, so this is not an engine failure a caller could branch on.
-		return 0, fmt.Errorf("sqlbridge: reading the affected row count: %w", err)
-	}
-	return affected, nil
+	return runExec(ctx, d.db, d.queryTimeout, command, args...)
 }
 
 // Call runs the stored procedure name, passing params by name, and reports only
@@ -125,20 +87,93 @@ func (d *DB) Exec(ctx context.Context, command string, args ...any) (int64, erro
 // including a row sink that relays it by returning rows.Err(). An error the row
 // sink raised itself is the caller's own and carries no sentinel.
 //
+// A procedure that refuses to run outside a transaction cannot be reached this
+// way, because every operation on a DB runs on the pool and commits as it goes.
+// Tx.Call is the same call inside one.
+//
 // ctx bounds the whole call, including the time the row sink spends reading, and
 // the resolved QueryTimeout applies when ctx carries no deadline of its own.
 func (d *DB) Call(ctx context.Context, name string, params ...Param) error {
+	return runCall(ctx, d.db, d.queryTimeout, name, params...)
+}
+
+// runQuery is Query's body, shared with Tx.Query. See Query for the contract.
+func runQuery(ctx context.Context, ex executor, timeout time.Duration,
+	query string, args ...any) iter.Seq2[*sql.Rows, error] {
+	return func(yield func(*sql.Rows, error) bool) {
+		ctx, cancel := pool.EnsureDeadline(ctx, timeout)
+		defer cancel()
+
+		rows, err := ex.QueryContext(ctx, query, args...)
+		if err != nil {
+			yield(nil, classify(err))
+			return
+		}
+		// The whole point: this runs however the loop below ends, including on a
+		// panic unwinding through yield, and it is what returns the connection.
+		// Registered after cancel so that it runs before it, releasing the rows
+		// while their context is still live.
+		//
+		// Cancelling the injected deadline would eventually close the rows too,
+		// since database/sql watches the context, but only on another goroutine
+		// and only when a deadline was injected in the first place. This close is
+		// the one that makes the release synchronous and unconditional.
+		//
+		// On a transaction it is doing more than returning a connection: open rows
+		// pin the transaction, so a commit before this ran would block rather than
+		// leak.
+		//
+		// Its error is dropped because it is not lost: database/sql folds a close
+		// failure into rows.Err(), which is reported below.
+		defer rows.Close()
+
+		for rows.Next() {
+			if !yield(rows, nil) {
+				return
+			}
+		}
+
+		if err := rows.Err(); err != nil {
+			yield(nil, classify(err))
+		}
+	}
+}
+
+// runExec is Exec's body, shared with Tx.Exec. See Exec for the contract.
+func runExec(ctx context.Context, ex executor, timeout time.Duration,
+	command string, args ...any) (int64, error) {
+	ctx, cancel := pool.EnsureDeadline(ctx, timeout)
+	defer cancel()
+
+	result, err := ex.ExecContext(ctx, command, args...)
+	if err != nil {
+		return 0, classify(err)
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		// Unreachable with this driver, which never fails here, but the count is
+		// not ours to invent if that changes. No sentinel: the command already
+		// ran, so this is not an engine failure a caller could branch on.
+		return 0, fmt.Errorf("sqlbridge: reading the affected row count: %w", err)
+	}
+	return affected, nil
+}
+
+// runCall is Call's body, shared with Tx.Call. See Call for the contract.
+func runCall(ctx context.Context, ex executor, timeout time.Duration,
+	name string, params ...Param) error {
 	c, err := assemble(params)
 	if err != nil {
 		return err
 	}
 
-	ctx, cancel := pool.EnsureDeadline(ctx, d.queryTimeout)
+	ctx, cancel := pool.EnsureDeadline(ctx, timeout)
 	defer cancel()
 
 	// A query rather than a command, because a procedure may return result sets
 	// and because reading them is what makes the output parameters arrive.
-	rows, err := d.db.QueryContext(ctx, name, c.args...)
+	rows, err := ex.QueryContext(ctx, name, c.args...)
 	if err != nil {
 		return classify(err)
 	}
