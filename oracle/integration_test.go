@@ -996,6 +996,219 @@ func TestIntegrationOracle(t *testing.T) {
 
 		assertConnectionReturned(t, db)
 	})
+
+	t.Run("a transaction commits when its function returns nil", func(t *testing.T) {
+		db := newClient(t, reachable)
+		table := createTable(t, db, "sqlbridge_tx_commit")
+
+		if err := db.Tx(t.Context(), nil, func(ctx context.Context, tx *oracle.Tx) error {
+			_, err := tx.Exec(ctx, "INSERT INTO "+table+" (id, name) VALUES (1, 'a')")
+			return err
+		}); err != nil {
+			t.Fatalf("Tx() = %v, want nil", err)
+		}
+
+		if got := countRows(t, db, table); got != 1 {
+			t.Errorf("%s holds %d rows, want 1: the transaction did not commit", table, got)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The caller's error comes back as they wrote it, so their own sentinel
+	// survives a rollback rather than being relabelled as a database failure.
+	t.Run("a transaction rolls back and returns its function's error unchanged", func(t *testing.T) {
+		db := newClient(t, reachable)
+		table := createTable(t, db, "sqlbridge_tx_rollback")
+
+		refused := errors.New("the caller changed their mind")
+		err := db.Tx(t.Context(), nil, func(ctx context.Context, tx *oracle.Tx) error {
+			if _, err := tx.Exec(ctx, "INSERT INTO "+table+" (id, name) VALUES (1, 'a')"); err != nil {
+				return err
+			}
+			return refused
+		})
+
+		if !errors.Is(err, refused) {
+			t.Fatalf("Tx() = %v, want the caller's own error", err)
+		}
+		if got := countRows(t, db, table); got != 0 {
+			t.Errorf("%s holds %d rows, want 0: the transaction did not roll back", table, got)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a panic rolls the transaction back and then continues", func(t *testing.T) {
+		db := newClient(t, reachable)
+		table := createTable(t, db, "sqlbridge_tx_panic")
+
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("Tx() swallowed the panic, want it to continue past the rollback")
+				}
+			}()
+
+			_ = db.Tx(t.Context(), nil, func(ctx context.Context, tx *oracle.Tx) error {
+				if _, err := tx.Exec(ctx, "INSERT INTO "+table+" (id, name) VALUES (1, 'a')"); err != nil {
+					t.Errorf("Exec() = %v, want nil", err)
+				}
+				panic("the caller's own panic")
+			})
+		}()
+
+		if got := countRows(t, db, table); got != 0 {
+			t.Errorf("%s holds %d rows, want 0: the panic did not roll back", table, got)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// A transaction is already one session's work, which is the whole of what
+	// DB.Call opens a connection for. The cursor therefore needs nothing extra
+	// here, and this is the subtest that proves it rather than assuming it.
+	t.Run("a cursor is read inside a transaction", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_tx_cursor",
+			"(result OUT SYS_REFCURSOR) AS "+
+				"BEGIN OPEN result FOR SELECT level AS n FROM dual CONNECT BY level <= 3; END;")
+
+		var got []int
+		if err := db.Tx(t.Context(), nil, func(ctx context.Context, tx *oracle.Tx) error {
+			return tx.Call(ctx, proc, oracle.Cursor("result", func(rows *sql.Rows) error {
+				for rows.Next() {
+					var n int
+					if err := rows.Scan(&n); err != nil {
+						return err
+					}
+					got = append(got, n)
+				}
+				return rows.Err()
+			}))
+		}); err != nil {
+			t.Fatalf("Tx.Call() = %v, want nil", err)
+		}
+
+		if want := []int{1, 2, 3}; !slices.Equal(got, want) {
+			t.Errorf("the row sink read %v, want %v", got, want)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The restriction that keeps a poisoned connection out of the pool. A wrapped
+	// transaction carries no *sql.Conn to condemn, so the cursor is refused rather
+	// than run without the repair the next subtest depends on.
+	t.Run("a cursor on a wrapped transaction is rejected before any work", func(t *testing.T) {
+		db := newClient(t, reachable)
+		table := createTable(t, db, "sqlbridge_tx_wrapped")
+		proc := createProcedure(t, db, "sqlbridge_tx_wrapped_cursor",
+			"(result OUT SYS_REFCURSOR) AS "+
+				"BEGIN OPEN result FOR SELECT level AS n FROM dual CONNECT BY level <= 3; END;")
+
+		tx, err := db.DB().BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatalf("BeginTx() = %v, want a transaction", err)
+		}
+		defer tx.Rollback()
+
+		read := false
+		err = db.WrapTx(tx).Call(t.Context(), proc, oracle.Cursor("result", func(*sql.Rows) error {
+			read = true
+			return nil
+		}))
+		if !errors.Is(err, oracle.ErrInvalidConfig) {
+			t.Fatalf("WrapTx().Call() = %v, want it to match ErrInvalidConfig", err)
+		}
+		if read {
+			t.Error("the row sink ran, want the call refused before any I/O")
+		}
+
+		// The transaction is untouched and still the caller's to use.
+		if _, err := db.WrapTx(tx).Exec(t.Context(),
+			"INSERT INTO "+table+" (id, name) VALUES (1, 'a')"); err != nil {
+			t.Errorf("WrapTx().Exec() = %v, want nil: the refusal ended the transaction", err)
+		}
+	})
+
+	// The transaction counterpart of the poisoned-session case above, and the
+	// reason DB.Tx holds a connection at all. The condemnation cannot happen while
+	// the transaction holds the session, so it happens after the rollback, and
+	// this is what proves it still happens.
+	t.Run("a cursor failing inside a transaction does not poison the next statement", func(t *testing.T) {
+		single := reachable
+		single.MaxOpenConns = 1
+		db := newClient(t, single)
+		fn := createFunction(t, db, "sqlbridge_tx_refuse",
+			"(n IN NUMBER) RETURN NUMBER AS BEGIN"+
+				" IF n > 1 THEN RAISE_APPLICATION_ERROR(-20002, 'not eligible after all'); END IF;"+
+				" RETURN n; END;")
+		proc := createProcedure(t, db, "sqlbridge_tx_cursor_raises",
+			"(result OUT SYS_REFCURSOR) AS BEGIN OPEN result FOR"+
+				" SELECT "+fn+"(level) AS n FROM dual CONNECT BY level <= 3; END;")
+
+		err := db.Tx(t.Context(), nil, func(ctx context.Context, tx *oracle.Tx) error {
+			return tx.Call(ctx, proc, oracle.Cursor("result", func(rows *sql.Rows) error {
+				for rows.Next() {
+				}
+				return rows.Err()
+			}))
+		})
+		if err == nil {
+			t.Fatal("Tx.Call() = nil, want the raised error to stop the read")
+		}
+
+		// The connection was closed rather than pooled, which with a pool of one
+		// leaves nothing behind at all.
+		if got := db.DB().Stats().OpenConnections; got != 0 {
+			t.Errorf("Stats().OpenConnections = %d, want 0:"+
+				" the broken session went back into the pool", got)
+		}
+
+		// The assertion that matters. This runs on a connection of its own and must
+		// answer its own question, not repeat the ORA-20002 above.
+		var got int
+		for rows, err := range db.Query(t.Context(), "SELECT 7 FROM dual") {
+			if err != nil {
+				t.Fatalf("the next statement = %v, want a row:"+
+					" it was handed the failed call's error", err)
+			}
+			if err := rows.Scan(&got); err != nil {
+				t.Fatalf("Scan() = %v, want nil", err)
+			}
+		}
+		if got != 7 {
+			t.Errorf("the next statement read %d, want 7", got)
+		}
+	})
+
+	t.Run("a raised error inside a transaction is still procedure-raised", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_tx_raises",
+			"AS BEGIN RAISE_APPLICATION_ERROR(-20001, 'not eligible'); END;")
+
+		err := db.Tx(t.Context(), nil, func(ctx context.Context, tx *oracle.Tx) error {
+			return tx.Call(ctx, proc)
+		})
+		if !errors.Is(err, oracle.ErrProcedureRaised) {
+			t.Fatalf("Tx.Call() = %v, want it to match ErrProcedureRaised", err)
+		}
+		assertConnectionReturned(t, db)
+	})
+}
+
+// countRows reports how many rows table holds, read on the pool rather than in
+// any transaction, so that an uncommitted write is not counted.
+func countRows(t *testing.T, db *oracle.DB, table string) int {
+	t.Helper()
+
+	count := -1
+	for rows, err := range db.Query(context.Background(), "SELECT COUNT(*) FROM "+table) {
+		if err != nil {
+			t.Fatalf("counting %s = %v, want a count", table, err)
+		}
+		if err := rows.Scan(&count); err != nil {
+			t.Fatalf("Scan() = %v, want nil", err)
+		}
+	}
+	return count
 }
 
 // createTable creates the named table and drops it when the test finishes, so
