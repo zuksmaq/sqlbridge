@@ -86,3 +86,77 @@ func Example() {
 		fmt.Println(total, status)
 	}
 }
+
+// The same three operations inside one transaction, which is what a procedure
+// guarding on @@TRANCOUNT needs. There is no Commit to forget: returning nil
+// commits and returning an error rolls back.
+func ExampleDB_Tx() {
+	ctx := context.Background()
+
+	db, err := mssql.New(ctx, mssql.Config{
+		Host:     "sqlserver.internal",
+		Database: "sales",
+		User:     "app",
+		Password: os.Getenv("SQLSERVER_PASSWORD"),
+	})
+	if err != nil {
+		log.Fatalf("opening the pool: %v", err)
+	}
+	defer db.Close()
+
+	// The context the function is handed carries the deadline bounding the whole
+	// transaction, so it is the one its operations should run under.
+	var batch []int64
+	err = db.Tx(ctx, nil, func(ctx context.Context, tx *mssql.Tx) error {
+		sink := mssql.Rows(func(rows *sql.Rows) error {
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					return err
+				}
+				batch = append(batch, id)
+			}
+			return rows.Err()
+		})
+		return tx.Call(ctx, "dbo.take_batch", sink)
+	})
+	if err != nil {
+		log.Fatalf("taking a batch: %v", err)
+	}
+	fmt.Printf("took %d messages\n", len(batch))
+}
+
+// A transaction another package owns. Nothing here commits or rolls it back, so
+// the work below and the outbox row it causes land together or not at all.
+func ExampleDB_WrapTx() {
+	ctx := context.Background()
+
+	db, err := mssql.New(ctx, mssql.Config{
+		Host:     "sqlserver.internal",
+		Database: "sales",
+		User:     "app",
+		Password: os.Getenv("SQLSERVER_PASSWORD"),
+	})
+	if err != nil {
+		log.Fatalf("opening the pool: %v", err)
+	}
+	defer db.Close()
+
+	tx, err := db.DB().BeginTx(ctx, nil)
+	if err != nil {
+		log.Fatalf("beginning a transaction: %v", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := db.WrapTx(tx).Exec(ctx,
+		"UPDATE dbo.customers SET region = @to WHERE id = @id",
+		sql.Named("to", "EMEA"), sql.Named("id", 1)); err != nil {
+		log.Fatalf("moving a customer: %v", err)
+	}
+
+	// ... outbox.Enqueue(ctx, tx, event) ...
+
+	if err := tx.Commit(); err != nil {
+		log.Fatalf("committing: %v", err)
+	}
+}

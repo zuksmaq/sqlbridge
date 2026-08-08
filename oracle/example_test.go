@@ -86,3 +86,50 @@ func Example() {
 		fmt.Println(total, summary)
 	}
 }
+
+// The same three operations inside one transaction. There is no Commit to
+// forget: returning nil commits and returning an error rolls back.
+//
+// A cursor needs a transaction this package began, which is what DB.Tx gives.
+// On one from DB.WrapTx a cursor is refused, because a session broken while
+// fetching it could not then be kept out of the pool.
+func ExampleDB_Tx() {
+	ctx := context.Background()
+
+	db, err := oracle.New(ctx, oracle.Config{
+		Host:     "oracle.internal",
+		Service:  "SALES",
+		User:     "app",
+		Password: os.Getenv("ORACLE_PASSWORD"),
+	})
+	if err != nil {
+		log.Fatalf("opening the pool: %v", err)
+	}
+	defer db.Close()
+
+	// The context the function is handed carries the deadline bounding the whole
+	// transaction, so it is the one its operations should run under.
+	var batch []int64
+	err = db.Tx(ctx, nil, func(ctx context.Context, tx *oracle.Tx) error {
+		if _, err := tx.Exec(ctx,
+			"UPDATE app.batches SET taken_at = SYSTIMESTAMP WHERE id = :id",
+			sql.Named("id", 1)); err != nil {
+			return err
+		}
+		return tx.Call(ctx, "app.take_batch",
+			oracle.Cursor("result", func(rows *sql.Rows) error {
+				for rows.Next() {
+					var id int64
+					if err := rows.Scan(&id); err != nil {
+						return err
+					}
+					batch = append(batch, id)
+				}
+				return rows.Err()
+			}))
+	})
+	if err != nil {
+		log.Fatalf("taking a batch: %v", err)
+	}
+	fmt.Printf("took %d messages\n", len(batch))
+}

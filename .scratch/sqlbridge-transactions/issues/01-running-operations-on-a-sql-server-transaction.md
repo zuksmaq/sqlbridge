@@ -10,7 +10,7 @@ be callable with `Call` rather than by hand through `DB()`.
 
 **Blocked by:** nothing. Builds on the existing `mssql` package.
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [ ] The bodies of `Query`, `Exec` and `Call` are shared between the
       pool and a transaction rather than duplicated, so the two paths
@@ -65,3 +65,31 @@ Mechanically this is a move, not a rewrite: `*sql.DB` and `*sql.Tx`
 both already satisfy an unexported two-method interface of
 `QueryContext` and `ExecContext`, and the existing bodies become
 functions taking it.
+
+**The caller's function had to receive the context.** The spec first
+had it as `fn func(*Tx) error`, which made the whole-transaction
+deadline undeliverable: the only context `fn` could reach was the one
+it closed over, which is the unbounded one the caller passed in. An
+operation given that context would inject its own per-operation
+deadline instead, and the transaction-level bound would cover the
+transaction handle rather than the work inside it. `fn` now takes the
+bounded context as its first argument, and the inner `EnsureDeadline`
+becomes the no-op it should be, because a deadline is already present.
+That is the difference between the decision being true and merely
+being written down.
+
+**Verified against a procedure that really does guard on
+`@@TRANCOUNT`.** Not only the container suite: the pair was run
+against a real procedure in a UAT environment that refuses outside a
+transaction. On the pool it raised, matched `ErrProcedureRaised`, and
+returned no result set. Through `Tx.Call` the same call ran and its
+row sink read a full batch. The transaction was rolled back rather
+than committed, because that procedure deletes what it returns.
+
+**The obvious assertion for a wrapped transaction blocks on itself.**
+Checking "0 rows before the caller commits" by counting on the pool
+waits until the deadline: the uncommitted row is locked and the count
+queues behind it. The subtest proves the transaction is still the
+caller's by running a second operation through the same wrapper —
+which could not succeed if this package had ended it — and counts only
+after the commit.
