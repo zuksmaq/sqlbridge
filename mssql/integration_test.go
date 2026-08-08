@@ -839,6 +839,271 @@ func TestIntegrationSQLServer(t *testing.T) {
 
 		assertConnectionReturned(t, db)
 	})
+
+	// The case the transaction path exists for. A procedure that guards on
+	// @@TRANCOUNT cannot be reached through the pool at all, and the pair below is
+	// the whole argument: refused on one path, answered on the other, with nothing
+	// about the call itself changed between them.
+	t.Run("a procedure requiring a transaction is refused on the pool and runs in one", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_tx_required",
+			"AS BEGIN "+
+				"IF @@TRANCOUNT = 0 BEGIN "+
+				"RAISERROR('The stored procedure must be executed within a transaction.', 16, 1); "+
+				"RETURN; END "+
+				"SELECT n FROM (VALUES (1), (2), (3)) AS t(n) ORDER BY n; END")
+
+		readAll := func(got *[]int) mssql.Param {
+			return mssql.Rows(func(r *sql.Rows) error {
+				for r.Next() {
+					var n int
+					if err := r.Scan(&n); err != nil {
+						return err
+					}
+					*got = append(*got, n)
+				}
+				return r.Err()
+			})
+		}
+
+		var onThePool []int
+		err := db.Call(t.Context(), proc, readAll(&onThePool))
+		if !errors.Is(err, mssql.ErrProcedureRaised) {
+			t.Fatalf("DB.Call() = %v, want it to match ErrProcedureRaised", err)
+		}
+		if len(onThePool) != 0 {
+			t.Errorf("DB.Call() read %v, want nothing from a refused call", onThePool)
+		}
+
+		var inATransaction []int
+		if err := db.Tx(t.Context(), nil, func(ctx context.Context, tx *mssql.Tx) error {
+			return tx.Call(ctx, proc, readAll(&inATransaction))
+		}); err != nil {
+			t.Fatalf("Tx.Call() = %v, want nil", err)
+		}
+		if want := []int{1, 2, 3}; !slices.Equal(inATransaction, want) {
+			t.Errorf("Tx.Call() read %v, want %v", inATransaction, want)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a transaction commits when its function returns nil", func(t *testing.T) {
+		db := newClient(t, reachable)
+		table := createTable(t, db, "sqlbridge_tx_commit")
+
+		if err := db.Tx(t.Context(), nil, func(ctx context.Context, tx *mssql.Tx) error {
+			_, err := tx.Exec(ctx, "INSERT INTO "+table+" (id, name) VALUES (1, 'a')")
+			return err
+		}); err != nil {
+			t.Fatalf("Tx() = %v, want nil", err)
+		}
+
+		if got := countRows(t, db, table); got != 1 {
+			t.Errorf("%s holds %d rows, want 1: the transaction did not commit", table, got)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The caller's error comes back as they wrote it, so their own sentinel
+	// survives a rollback rather than being relabelled as a database failure.
+	t.Run("a transaction rolls back and returns its function's error unchanged", func(t *testing.T) {
+		db := newClient(t, reachable)
+		table := createTable(t, db, "sqlbridge_tx_rollback")
+
+		refused := errors.New("the caller changed their mind")
+		err := db.Tx(t.Context(), nil, func(ctx context.Context, tx *mssql.Tx) error {
+			if _, err := tx.Exec(ctx, "INSERT INTO "+table+" (id, name) VALUES (1, 'a')"); err != nil {
+				return err
+			}
+			return refused
+		})
+
+		if !errors.Is(err, refused) {
+			t.Fatalf("Tx() = %v, want the caller's own error", err)
+		}
+		if got := countRows(t, db, table); got != 0 {
+			t.Errorf("%s holds %d rows, want 0: the transaction did not roll back", table, got)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a panic rolls the transaction back and then continues", func(t *testing.T) {
+		db := newClient(t, reachable)
+		table := createTable(t, db, "sqlbridge_tx_panic")
+
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("Tx() swallowed the panic, want it to continue past the rollback")
+				}
+			}()
+
+			_ = db.Tx(t.Context(), nil, func(ctx context.Context, tx *mssql.Tx) error {
+				if _, err := tx.Exec(ctx, "INSERT INTO "+table+" (id, name) VALUES (1, 'a')"); err != nil {
+					t.Errorf("Exec() = %v, want nil", err)
+				}
+				panic("the caller's own panic")
+			})
+		}()
+
+		if got := countRows(t, db, table); got != 0 {
+			t.Errorf("%s holds %d rows, want 0: the panic did not roll back", table, got)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The drain guarantee has to hold on this path too, and the return status is
+	// the answer that only a real drain produces: asking for one over rows nobody
+	// reads is the call that fails outright without it.
+	t.Run("output parameters and the return status are valid on return inside a transaction", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_tx_outputs",
+			"@count INT OUTPUT AS "+
+				"SELECT n FROM (VALUES (1), (2)) AS t(n) ORDER BY n; "+
+				"SET @count = 2; RETURN 9")
+
+		var (
+			count  int
+			status int32
+		)
+		if err := db.Tx(t.Context(), nil, func(ctx context.Context, tx *mssql.Tx) error {
+			return tx.Call(ctx, proc, mssql.Out("count", &count), mssql.ReturnStatus(&status))
+		}); err != nil {
+			t.Fatalf("Tx.Call() = %v, want nil", err)
+		}
+
+		if count != 2 {
+			t.Errorf("@count = %d, want 2 immediately on return", count)
+		}
+		if status != 9 {
+			t.Errorf("the return status = %d, want 9 immediately on return", status)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// Open rows pin a transaction, so this is where a missed Close costs more than
+	// a connection: the commit that follows would block rather than leak. Breaking
+	// out of the loop is the path that would leave them open if the iterator did
+	// not close them.
+	t.Run("rows left unread inside a transaction do not block the commit", func(t *testing.T) {
+		db := newClient(t, reachable)
+		table := createTable(t, db, "sqlbridge_tx_unread_rows")
+
+		if err := db.Tx(t.Context(), nil, func(ctx context.Context, tx *mssql.Tx) error {
+			for rows, err := range tx.Query(ctx, manyRowsQuery) {
+				if err != nil {
+					return err
+				}
+				var n int
+				if err := rows.Scan(&n); err != nil {
+					return err
+				}
+				break
+			}
+			_, err := tx.Exec(ctx, "INSERT INTO "+table+" (id, name) VALUES (1, 'a')")
+			return err
+		}); err != nil {
+			t.Fatalf("Tx() = %v, want nil: the rows were still open at the commit", err)
+		}
+
+		if got := countRows(t, db, table); got != 1 {
+			t.Errorf("%s holds %d rows, want 1", table, got)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	t.Run("a procedure raise inside a transaction is still procedure-raised", func(t *testing.T) {
+		db := newClient(t, reachable)
+		proc := createProcedure(t, db, "sqlbridge_tx_raises",
+			"AS THROW 51000, 'not eligible', 1")
+
+		err := db.Tx(t.Context(), nil, func(ctx context.Context, tx *mssql.Tx) error {
+			return tx.Call(ctx, proc)
+		})
+		if !errors.Is(err, mssql.ErrProcedureRaised) {
+			t.Fatalf("Tx.Call() = %v, want it to match ErrProcedureRaised", err)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// A wrapped transaction is the messaging/outbox case: someone else began it and
+	// they commit it, so nothing this package does may end it early.
+	t.Run("a wrapped transaction stays the caller's to commit", func(t *testing.T) {
+		db := newClient(t, reachable)
+		table := createTable(t, db, "sqlbridge_tx_wrapped")
+
+		tx, err := db.DB().BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatalf("BeginTx() = %v, want a transaction", err)
+		}
+		defer tx.Rollback()
+
+		wrapped := db.WrapTx(tx)
+		if _, err := wrapped.Exec(t.Context(),
+			"INSERT INTO "+table+" (id, name) VALUES (1, 'a')"); err != nil {
+			t.Fatalf("WrapTx().Exec() = %v, want nil", err)
+		}
+
+		// Still open and still the caller's: a second operation through the same
+		// wrapper succeeds, which it could not if this package had ended the
+		// transaction. Counting on the pool is what this cannot do — the
+		// uncommitted row is locked, and the count would block until the
+		// deadline rather than report 0.
+		if _, err := wrapped.Exec(t.Context(),
+			"INSERT INTO "+table+" (id, name) VALUES (2, 'b')"); err != nil {
+			t.Fatalf("WrapTx().Exec() = %v, want nil: the transaction was ended early", err)
+		}
+
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("Commit() = %v, want nil", err)
+		}
+		if got := countRows(t, db, table); got != 2 {
+			t.Errorf("%s holds %d rows, want 2 after the caller commits", table, got)
+		}
+		assertConnectionReturned(t, db)
+	})
+
+	// The deadline covers the whole transaction rather than each operation, which
+	// is what an open transaction holding locks needs. Sleeping past it between two
+	// operations is the shape that a per-operation deadline would let through.
+	t.Run("a deadline bounds the whole transaction and not each operation", func(t *testing.T) {
+		db := newClient(t, reachable)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+
+		err := db.Tx(ctx, nil, func(ctx context.Context, tx *mssql.Tx) error {
+			if _, err := tx.Exec(ctx, "SELECT 1"); err != nil {
+				return err
+			}
+			// Work of the caller's own, which a per-operation deadline would not
+			// see, taking the transaction past the deadline it was begun under.
+			time.Sleep(700 * time.Millisecond)
+			_, err := tx.Exec(ctx, "SELECT 1")
+			return err
+		})
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Tx() = %v, want it to match context.DeadlineExceeded", err)
+		}
+	})
+}
+
+// countRows reports how many rows table holds, read on the pool rather than in
+// any transaction, so that an uncommitted write is not counted.
+func countRows(t *testing.T, db *mssql.DB, table string) int {
+	t.Helper()
+
+	count := -1
+	for rows, err := range db.Query(context.Background(), "SELECT COUNT(*) FROM "+table) {
+		if err != nil {
+			t.Fatalf("counting %s = %v, want a count", table, err)
+		}
+		if err := rows.Scan(&count); err != nil {
+			t.Fatalf("Scan() = %v, want nil", err)
+		}
+	}
+	return count
 }
 
 // createTable creates the named table and drops it when the test finishes, so

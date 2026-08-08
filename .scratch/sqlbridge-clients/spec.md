@@ -609,7 +609,11 @@ under `internal/dbtest`.
 ## Out of Scope
 
 - Transactions as a modelled concept. `DB()` exposes the pool and
-  `BeginTx` is the caller's to use.
+  `BeginTx` is the caller's to use. **Reversed** by
+  `.scratch/sqlbridge-transactions/spec.md` and ADR-0006: the escape
+  hatch is real, but a caller taking it loses the sentinels, the drain,
+  the injected deadline and the guaranteed close, and re-implements all
+  four differently at every call site.
 - Retries of any kind, per ADR-0005.
 - A shared interface, a dialect selector, or any way to write code that
   works against both engines unchanged, per ADR-0001.
