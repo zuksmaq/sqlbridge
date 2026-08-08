@@ -199,6 +199,102 @@ default test suite, so an API change breaks the build rather than
 leaving them wrong. A listing here is only Markdown and can drift from
 them — read the files, or pkg.go.dev, if the two ever disagree.
 
+## Transactions
+
+Every operation shown above runs on the pool and commits as it goes.
+`Tx` runs the same three operations inside one transaction instead. It
+commits when your function returns nil, rolls back when it returns an
+error, and rolls back before a panic continues:
+
+```go
+err := db.Tx(ctx, nil, func(ctx context.Context, tx *mssql.Tx) error {
+    if _, err := tx.Exec(ctx,
+        "UPDATE dbo.accounts SET balance = balance - @n WHERE id = @id",
+        sql.Named("n", 100), sql.Named("id", 1)); err != nil {
+        return err
+    }
+    _, err := tx.Exec(ctx,
+        "UPDATE dbo.accounts SET balance = balance + @n WHERE id = @id",
+        sql.Named("n", 100), sql.Named("id", 2))
+    return err
+})
+```
+
+`tx.Query`, `tx.Exec` and `tx.Call` are `db.Query`, `db.Exec` and
+`db.Call` — same parameters, same sentinels, same guarantees. Which one
+you get is decided by what you are holding.
+
+The context bounds the whole transaction rather than each operation in
+it. An open transaction holds locks, so an unbounded one is worse than
+an unbounded query; if the work inside will take longer than the
+default `QueryTimeout`, pass a context that says so. Use the context
+your function is handed rather than the one you closed over — that is
+the one carrying the deadline.
+
+There is no `Begin` handing back a transaction you have to finish. A
+`Commit` that must be remembered on every path is one that will be
+missed on the rare path, which is the same reasoning ADR-0004 applies
+to result sets.
+
+### A procedure that requires a transaction
+
+Some procedures guard on `@@TRANCOUNT` and refuse to run without a
+caller's transaction. On the pool such a procedure raises, and the
+raise arrives as `ErrProcedureRaised` like any other deliberate
+rejection, because that is what it is:
+
+```go
+var batch []Message
+err := db.Tx(ctx, nil, func(ctx context.Context, tx *mssql.Tx) error {
+    sink := mssql.Rows(func(rows *sql.Rows) error {
+        for rows.Next() {
+            var m Message
+            if err := rows.Scan(&m.ID, &m.Body); err != nil {
+                return err
+            }
+            batch = append(batch, m)
+        }
+        return rows.Err()
+    })
+    return tx.Call(ctx, "dbo.take_batch", sink)
+})
+```
+
+Reaching for `DB()` and `BeginTx` by hand is what this replaces. That
+works, and it costs the sentinels, the drain that makes output
+parameters and the return status valid on return, the injected
+deadline, and the rows closed however the call ends — each of which
+then gets re-implemented at the call site, differently. ADR-0006
+records the reasoning.
+
+### A transaction someone else owns
+
+`WrapTx` takes a `*sql.Tx` you began, for the case where another
+package — `messaging/outbox`, say — owns the transaction and this one
+is only a participant. Nothing here commits or rolls it back; it stays
+yours:
+
+```go
+tx, err := db.DB().BeginTx(ctx, nil)
+if err != nil {
+    return err
+}
+defer tx.Rollback()
+
+if _, err := db.WrapTx(tx).Exec(ctx, "INSERT INTO dbo.orders …"); err != nil {
+    return err
+}
+if err := outbox.Enqueue(ctx, tx, event); err != nil {
+    return err
+}
+return tx.Commit()
+```
+
+On Oracle a call carrying a `Cursor` is rejected on a wrapped
+transaction, for the reason in
+[the warts](#an-oracle-cursor-needs-a-transaction-sqlbridge-began).
+`DB.Tx` reads cursors normally.
+
 ## Sizing the pool
 
 A `Config` carrying only its connection identity describes a
@@ -368,6 +464,28 @@ is guessed in its place. The connection is closed rather than returned
 to the pool, because what went unread stays on the session and would
 otherwise reach the next caller's statement; the cost is a reconnect,
 paid only on a failure.
+
+### An Oracle cursor needs a transaction sqlbridge began
+
+Closing the connection described just above is the repair that keeps a
+poisoned session out of the pool, and it is the one thing that does not
+survive being handed a transaction from outside. It works through
+`conn.Raw`, which `*sql.Conn` has and `*sql.Tx` does not, and the
+`ErrConnReset` that triggers it is not an error `database/sql`
+recognises and cleans up after by itself.
+
+`DB.Tx` therefore begins its transaction on a connection it holds for
+the transaction's lifetime, and reads cursors normally. `WrapTx` has no
+connection to reach, so a call carrying a `Cursor` on a wrapped
+transaction is rejected as `ErrInvalidConfig` before any I/O rather than
+run without the repair. An error you can see beats a pool poisoned
+silently — the same trade
+[ADR-0003](docs/adr/0003-context-is-the-only-timeout.md) makes when it
+rejects a connection string whose timeout policy cannot be enforced.
+
+Everything else works on a wrapped Oracle transaction unrestricted, and
+SQL Server carries no equivalent restriction: it has no cursors to read
+and needs no session condemned.
 
 ## Nothing is retried
 

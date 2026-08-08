@@ -10,7 +10,7 @@ transaction gives it no way to reach.
 
 **Blocked by:** 01 — Running operations on a SQL Server transaction.
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [ ] `Query`, `Exec` and `Call` are available on an Oracle
       transaction with the same names and parameters as the SQL
@@ -64,6 +64,16 @@ The fix for the managed form is to begin the transaction on a
 connection the `Tx` holds: `d.db.Conn(ctx)` then `conn.BeginTx(…)`,
 keeping the `*sql.Conn` for exactly this. Full parity with `Call`.
 
+**The condemnation has to happen after the rollback, not during it.**
+`Conn.Raw` grabs the driver's connection and hands it to the callback;
+`database/sql` has no notion of a transaction still holding that
+connection, so condemning mid-transaction would pull the session out
+from under the rollback that is about to run. `Tx.Call` therefore only
+records that the session broke, and `DB.Tx` acts on it once the
+transaction is over — which is what the deferred-call ordering in
+`DB.Tx` is arranged to guarantee: rollback, then condemn, then close,
+then release the injected deadline.
+
 **Why a cursor on a wrapped transaction is rejected rather than
 documented.** A transaction begun by someone else carries no
 `*sql.Conn` to reach, so the condemnation above is impossible and the
@@ -73,6 +83,13 @@ precedent is ADR-0003, which rejects TNS connect descriptors through
 would leave it running without the policy the decision exists to
 guarantee. Silently poisoning a pool is worse than an error at
 assembly time.
+
+**The test that reached for `dual` had no privilege to.** The subtest
+proving a refused cursor leaves a wrapped transaction usable first
+tried `UPDATE dual SET dummy = dummy WHERE 1 = 0` as a harmless
+statement. It is not harmless: the container's test user gets
+`ORA-41900: missing UPDATE privilege on "SYS"."DUAL"`. It writes to a
+table the test creates instead.
 
 **The motivating case is one-sided, and that is fine.** Oracle is
 transactional by default and no Oracle procedure raises "must be

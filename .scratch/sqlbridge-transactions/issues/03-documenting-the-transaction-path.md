@@ -7,7 +7,7 @@ one restriction the Oracle package carries.
 
 **Blocked by:** 02 — Running operations on an Oracle transaction.
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 Docs only: this batch carries `[skip ci]` in its head commit.
 

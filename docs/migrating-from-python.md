@@ -50,17 +50,28 @@ no `commit()` to forget — but equally, two `Exec` calls that used to be
 one transaction in Python are now two, and a failure between them
 leaves the first applied.
 
-Where that matters, take the pool and be explicit:
+Where that matters, be explicit — and closer to the Python you came
+from than it first looks, because there is still no `commit()` to
+forget. `Tx` commits when your function returns nil and rolls back when
+it does not:
 
 ```go
-tx, err := db.DB().BeginTx(ctx, nil)
-if err != nil {
+return db.Tx(ctx, nil, func(ctx context.Context, tx *mssql.Tx) error {
+    if _, err := tx.Exec(ctx, "…"); err != nil {
+        return err
+    }
+    _, err := tx.Exec(ctx, "…")
     return err
-}
-defer tx.Rollback()
-// ... tx.ExecContext(ctx, …) ...
-return tx.Commit()
+})
 ```
+
+`tx.Query`, `tx.Exec` and `tx.Call` are the pool's three operations with
+the same parameters and the same guarantees, so a procedure that
+requires a caller's transaction is `tx.Call` and nothing more.
+
+`db.DB().BeginTx` is still there for a transaction another package owns,
+and `WrapTx` runs these operations on one. Reach for the raw `*sql.Tx`
+only when something else is holding it.
 
 ## A deadline replaces every timeout setting
 

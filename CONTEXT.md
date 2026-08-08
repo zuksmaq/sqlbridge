@@ -61,6 +61,13 @@ addresses a database by name instead, so the two configurations differ
 here deliberately.
 _Avoid_: SID, instance, database
 
+**Transaction**:
+A unit of work the engine commits or discards as one. A _managed_
+transaction is one this library began and will finish; a _wrapped_ one
+was begun elsewhere and stays its owner's to finish. Only the managed
+kind can be repaired when a session breaks under it.
+_Avoid_: unit of work, batch, atomic block
+
 **Transient failure**:
 A failure that repeating the operation could plausibly resolve. Whether
 repeating it is _safe_ is a separate question, and not this library's
@@ -74,7 +81,8 @@ _Avoid_: retryable error, temporary error
   is unified that the engines do not genuinely share.
 - Result sets are streamed. The library never collects rows on the
   caller's behalf.
-- Transactions belong to the caller. This library does not model them.
+- The three operations run on a transaction as readily as on the pool,
+  and a transaction this library began is one it also finishes.
 - Every operation takes a `context.Context` as its first argument, and
   that context is the only thing bounding how long the operation runs.
 - A connection is never left in the caller's hands to release.
